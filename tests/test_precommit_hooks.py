@@ -7,6 +7,7 @@ and multi-platform build and test matrix orchestration.
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -560,6 +561,100 @@ class TestPackagingConfigs(unittest.TestCase):
             content,
             "Patch must contain escaped quotes for NSIS command in CMake string"
         )
+
+
+class TestCMakeModernization(unittest.TestCase):
+    """
+    Test suite verifying modern target-based CMake usage and absence of legacy global commands.
+    """
+
+    FORBIDDEN_GLOBALS_PATTERN = re.compile(
+        r"^\s*(?:include_directories|link_libraries|link_directories|"
+        r"add_compile_options|add_definitions|add_compile_definitions|"
+        r"add_link_options)\s*\(",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    FORBIDDEN_FLAGS_PATTERN = re.compile(
+        r"^\s*set\s*\(\s*CMAKE_(?:C|CXX)_FLAGS\b",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    TARGET_CMD_PATTERN = re.compile(
+        r"\b(target_(?:link_libraries|include_directories|compile_options|"
+        r"compile_definitions|compile_features|link_options))\s*\(([^)]*)\)",
+        re.IGNORECASE | re.DOTALL,
+    )
+
+    def test_repo_cmakelists_use_target_commands_without_globals(self):
+        """
+        Verify root CMakeLists.txt and tests/CMakeLists.txt contain no global CMake directives
+        and use explicit visibility keywords on all target_* commands.
+        """
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        for rel_path in ["CMakeLists.txt", os.path.join("tests", "CMakeLists.txt")]:
+            full_path = os.path.join(repo_root, rel_path)
+            self.assertTrue(os.path.isfile(full_path), f"Missing {rel_path}")
+            with open(full_path, "r", encoding="utf-8") as f:
+                content = f.read()
+
+            self.assertIsNone(
+                self.FORBIDDEN_GLOBALS_PATTERN.search(content),
+                f"Found forbidden global CMake directive in {rel_path}",
+            )
+            self.assertIsNone(
+                self.FORBIDDEN_FLAGS_PATTERN.search(content),
+                f"Found global CMAKE_C_FLAGS/CMAKE_CXX_FLAGS mutation in {rel_path}",
+            )
+            for match in self.TARGET_CMD_PATTERN.finditer(content):
+                cmd_name, args = match.group(1), match.group(2)
+                self.assertRegex(
+                    args,
+                    r"\b(?:PRIVATE|PUBLIC|INTERFACE)\b",
+                    f"{cmd_name} in {rel_path} must specify PRIVATE, PUBLIC, or INTERFACE",
+                )
+
+        with open(os.path.join(repo_root, "tests", "CMakeLists.txt"), "r", encoding="utf-8") as f:
+            tests_cmake = f.read()
+        self.assertNotIn("project(", tests_cmake)
+        self.assertNotIn("enable_testing(", tests_cmake)
+        self.assertNotIn("SanityCheck", tests_cmake)
+
+    def test_patch_cmakelists_additions_use_target_commands_without_globals(self):
+        """
+        Verify added CMake lines in patches/0001-Windows-native-builds.patch contain no global
+        CMake directives, disable auto-win-msvc tests, and use visibility keywords on target_* calls.
+        """
+        patch_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "patches", "0001-Windows-native-builds.patch")
+        )
+        with open(patch_path, "r", encoding="utf-8") as f:
+            patch_lines = f.readlines()
+
+        added_lines = [
+            line[1:]
+            for line in patch_lines
+            if line.startswith("+") and not line.startswith("+++")
+        ]
+        added_cmake = "".join(added_lines)
+
+        self.assertIsNone(
+            self.FORBIDDEN_GLOBALS_PATTERN.search(added_cmake),
+            "Patch adds forbidden global CMake command instead of target_*",
+        )
+        self.assertIsNone(
+            self.FORBIDDEN_FLAGS_PATTERN.search(added_cmake),
+            "Patch mutates global CMAKE_C_FLAGS/CMAKE_CXX_FLAGS instead of target_compile_options",
+        )
+        self.assertIn("AUTO_WIN_MSVC_BUILD_TESTING OFF", added_cmake)
+        self.assertIn("add_library(valkey_msvc_compat INTERFACE)", added_cmake)
+        self.assertNotIn("win_kill", added_cmake)
+
+        for match in self.TARGET_CMD_PATTERN.finditer(added_cmake):
+            cmd_name, args = match.group(1), match.group(2)
+            self.assertRegex(
+                args,
+                r"\b(?:PRIVATE|PUBLIC|INTERFACE)\b",
+                f"{cmd_name} in patch must specify PRIVATE, PUBLIC, or INTERFACE: {args!r}",
+            )
 
 
 if __name__ == "__main__":
