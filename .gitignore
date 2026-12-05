@@ -9,6 +9,8 @@ build*/
 
 # Test Outputs
 test_output.txt
+server_test.log
+dump.rdb
 malloc_log.txt
 .coverage
 

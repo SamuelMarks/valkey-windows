@@ -1,30 +1,79 @@
-# See https://pre-commit.com for more information
-# See https://pre-commit.com/hooks.html for more hooks
+# =============================================================================
+# .pre-commit-config.yaml - Pre-Commit Quality, Typing, Coverage & Hygiene Gates
+# =============================================================================
+
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
     hooks:
       - id: check-yaml
+      - id: check-toml
       - id: check-added-large-files
       - id: check-case-conflict
       - id: check-merge-conflict
+      - id: end-of-file-fixer
+        exclude: '(?i)(\.(cmd|bat|ps1|patch|diff|c|h))$'
+      - id: trailing-whitespace
+        exclude: '(?i)(\.(cmd|bat|ps1|patch|diff|c|h))$'
 
   - repo: local
     hooks:
+      - id: forbid-c-headers-and-sources
+        name: Forbid new .c and .h files in valkey-windows
+        language: fail
+        entry: "Direct .c/.h edits or additions are forbidden in valkey-windows; patch valkey CMake and use ../auto-win-msvc."
+        files: '(?i)\.(c|h|h\.in)$'
+        exclude: '^tests/test_issue_1\.c$'
+
       - id: enforce-gitattributes
         name: Enforce .gitattributes line endings & encoding
-        entry: python scripts/enforce_gitattributes.py --fix
-        language: python
+        entry: python3 scripts/enforce_gitattributes.py --fix
+        language: system
         pass_filenames: true
+
+      - id: ruff-check
+        name: Ruff Linter (D, DOC, ANN, B, E, F, I, UP, W)
+        entry: ruff check scripts tests
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: ruff-format
+        name: Ruff Formatter Check
+        entry: ruff format --check scripts tests
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: interrogate
+        name: Interrogate 100% Docstring Coverage
+        entry: interrogate --fail-under=100 -vv scripts tests
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: mypy
+        name: Mypy Strict Type Checking
+        entry: mypy --strict scripts tests
+        language: system
+        pass_filenames: false
+        types: [python]
+
+      - id: pytest-coverage
+        name: Pytest 100% Line, Branch & Function Coverage
+        entry: pytest --cov=scripts --cov=tests --cov-branch --cov-fail-under=100
+        language: system
+        pass_filenames: false
+        always_run: true
 
       - id: build
         name: Build (MSVC / Wine)
-        entry: python scripts/precommit_matrix.py build
-        language: python
+        entry: python3 scripts/precommit_matrix.py build
+        language: system
         pass_filenames: false
 
       - id: test
         name: Test (MSVC / Wine)
-        entry: python scripts/precommit_matrix.py test
-        language: python
+        entry: python3 scripts/precommit_matrix.py test
+        language: system
         pass_filenames: false

@@ -1,7 +1,19 @@
-name: Build and Release Valkey Windows
+# =============================================================================
+# .github/workflows/release.yml - CI/CD Pipeline for Valkey Windows
+#
+# Runs Python static analysis (ruff, interrogate, mypy --strict, pytest 100%
+# branch coverage, pre-commit), compiles Valkey natively with MSVC (x86_64) on
+# windows-latest against the latest unpinned auto-win-msvc (master), executes
+# CTest and E2E functional tests, packages ZIP, NSIS (.exe), and WiX (.msi)
+# installers via CPack, and publishes GitHub Releases on version tags.
+# =============================================================================
+
+name: CI
 
 on:
   push:
+    branches:
+      - master
     tags:
       - 'v*'
       - '9.*'
@@ -9,8 +21,11 @@ on:
       - '7.*'
       - '[0-9]+.*'
       - '*unstable*'
+  pull_request:
+    branches:
+      - master
   schedule:
-    - cron: '0 0 * * 0' # Weekly check for new releases
+#    - cron: '0 0 * * 0' # Weekly check for new releases
   workflow_dispatch:
     inputs:
       version:
@@ -25,6 +40,34 @@ permissions:
   contents: write
 
 jobs:
+  qa:
+    name: Python QA, Typing, Doc & Test Coverage
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Build Scripts
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install QA Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pytest-cov mypy ruff interrogate pre-commit
+
+      - name: Run Linting, Formatting, Doc Coverage, Strict Typing, Unit Tests & Pre-Commit
+        run: |
+          ruff check scripts tests
+          ruff format --check scripts tests
+          interrogate --fail-under=100 -vv scripts tests
+          mypy --strict scripts tests
+          pytest --cov=scripts --cov=tests --cov-branch --cov-fail-under=100
+          pre-commit run --all-files
+
   check-upstream:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
@@ -51,13 +94,21 @@ jobs:
           fi
 
   build:
-    needs: [check-upstream]
-    if: always() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || (github.event_name == 'schedule' && needs.check-upstream.outputs.should_build == 'true'))
+    needs: [qa, check-upstream]
+    if: >-
+      always() &&
+      needs.qa.result == 'success' &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        github.event_name == 'push' ||
+        github.event_name == 'pull_request' ||
+        (github.event_name == 'schedule' && needs.check-upstream.outputs.should_build == 'true')
+      )
     runs-on: windows-latest
     permissions:
       contents: write
     env:
-      VERSION: ${{ github.event.inputs.version || github.event.inputs.valkey_ref || needs.check-upstream.outputs.version || github.ref_name }}
+      RAW_VERSION: ${{ github.event.inputs.version || github.event.inputs.valkey_ref || needs.check-upstream.outputs.version || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
     steps:
       - name: Checkout Build Scripts
         uses: actions/checkout@v7
@@ -66,15 +117,35 @@ jobs:
 
       - name: Determine Upstream Ref
         id: determine_ref
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ref = $env:VERSION
-          if ($ref -match '^v(?<version>\d.*)') {
-              $ref = $Matches.version
+          $ref = $env:RAW_VERSION
+          if ([string]::IsNullOrWhiteSpace($ref)) {
+              try {
+                  $headers = @{ "Accept" = "application/vnd.github+json" }
+                  if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+                      $headers["Authorization"] = "Bearer $env:GH_TOKEN"
+                  }
+                  $release = Invoke-RestMethod -Uri "https://api.github.com/repos/valkey-io/valkey/releases/latest" -Headers $headers
+                  $ref = $release.tag_name
+              } catch {
+                  $ref = "9.2.1"
+              }
+              if ([string]::IsNullOrWhiteSpace($ref)) {
+                  $ref = "9.2.1"
+              }
+          }
+          $versionLabel = $ref
+          if ($ref -match '^v(?<ver>\d.*)') {
+              $ref = $Matches.ver
           } elseif ($ref -match 'unstable') {
               $ref = 'unstable'
           }
+          echo "VERSION=$versionLabel" >> $env:GITHUB_ENV
           echo "UPSTREAM_REF=$ref" >> $env:GITHUB_ENV
-        shell: pwsh
+          Write-Host "Resolved Valkey upstream ref: $ref (version: $versionLabel)"
 
       - name: Checkout Valkey
         uses: actions/checkout@v7
@@ -83,49 +154,83 @@ jobs:
           ref: ${{ env.UPSTREAM_REF }}
           path: valkey
 
-      - name: Checkout auto-win-msvc
+      - name: Checkout auto-win-msvc (latest master)
         uses: actions/checkout@v7
         with:
           repository: SamuelMarks/auto-win-msvc
+          ref: master
           path: auto-win-msvc
-        continue-on-error: true
+
+      - name: Install NSIS and WiX Toolset
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+              choco install nsis -y --no-progress
+          }
+          $nsisDir = "${env:ProgramFiles(x86)}\NSIS"
+          if (Test-Path $nsisDir) {
+              echo "$nsisDir" >> $env:GITHUB_PATH
+          }
+
+          if (-not (Get-Command candle -ErrorAction SilentlyContinue)) {
+              choco install wixtoolset -y --no-progress
+          }
+          $wixBin = $null
+          if ($env:WIX -and (Test-Path (Join-Path $env:WIX "bin\candle.exe"))) {
+              $wixBin = Join-Path $env:WIX "bin"
+          } else {
+              $found = Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset*\bin\candle.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($found) {
+                  $wixBin = $found.DirectoryName
+              }
+          }
+          if ($wixBin) {
+              echo "$wixBin" >> $env:GITHUB_PATH
+          } else {
+              Write-Error "WiX Toolset (candle.exe) not found after installation."
+              exit 1
+          }
 
       - name: Apply Windows Build Patch
         working-directory: valkey
-        run: |
-          git apply --ignore-whitespace ../build-repo/patches/0001-Windows-native-builds.patch
+        run: git apply --ignore-whitespace ../build-repo/patches/0001-Windows-native-builds.patch
 
-      - name: Prepare Windows Service Wrapper
-        working-directory: valkey
+      - name: Prepare Packaging Assets
+        shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://github.com/winsw/winsw/releases/download/v3.0.0-alpha.11/WinSW-x64.exe" -OutFile "valkey-service.exe"
-          Copy-Item "..\build-repo\packaging\valkey-service.xml" -Destination "valkey-service.xml"
-
-      - name: Install NSIS
-        run: choco install nsis -y
-
-      - name: Configure CPack Packaging
-        working-directory: valkey
-        run: |
-          Copy-Item "COPYING" -Destination "COPYING.txt"
-          Copy-Item -Recurse "..\build-repo\packaging" "..\packaging"
+          Write-Host "Downloading WinSW..."
+          Invoke-WebRequest -Uri "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe" -OutFile "valkey\valkey-service.exe"
+          Copy-Item "build-repo\packaging\valkey-service.xml" "valkey\valkey-service.xml" -Force
+          Copy-Item "valkey\COPYING" "valkey\COPYING.txt" -Force
+          New-Item -ItemType Directory -Force -Path "packaging" | Out-Null
+          Copy-Item "build-repo\packaging\wix_patch.xml" "packaging\wix_patch.xml" -Force
 
       - name: Configure CMake
         working-directory: valkey
+        shell: pwsh
         run: |
-          $ErrorActionPreference = "Continue"
-          cmake -G "Visual Studio 18 2026" -A x64 -B build_msvc2026 -S . 2> $null
-          if ($LASTEXITCODE -ne 0) {
-              cmake -G "Visual Studio 17 2022" -A x64 -B build_msvc2026 -S . 2> $null
-              if ($LASTEXITCODE -ne 0) {
-                  cmake -B build_msvc2026 -S .
-                  if ($LASTEXITCODE -ne 0) {
-                      Write-Error "CMake configuration failed."
-                      exit 1
-                  }
+          $configured = $false
+          foreach ($gen in @("Visual Studio 18 2026", "Visual Studio 17 2022")) {
+              if (Test-Path build_msvc2026) {
+                  Remove-Item -Recurse -Force build_msvc2026
+              }
+              Write-Host "Attempting CMake configuration with generator: $gen"
+              cmake -G $gen -A x64 -B build_msvc2026 -S .
+              if ($LASTEXITCODE -eq 0) {
+                  $configured = $true
+                  break
               }
           }
-        shell: pwsh
+          if (-not $configured) {
+              if (Test-Path build_msvc2026) {
+                  Remove-Item -Recurse -Force build_msvc2026
+              }
+              cmake -B build_msvc2026 -S .
+              if ($LASTEXITCODE -ne 0) {
+                  Write-Error "CMake configuration failed."
+                  exit 1
+              }
+          }
 
       - name: Build Valkey
         working-directory: valkey
@@ -134,6 +239,18 @@ jobs:
       - name: Package with CPack
         working-directory: valkey/build_msvc2026
         run: cpack -C Release
+
+      - name: Build and Run CTest Harness
+        shell: pwsh
+        run: |
+          $serverExe = (Resolve-Path "valkey\build_msvc2026\bin\Release\valkey-server.exe").Path
+          $cliExe = (Resolve-Path "valkey\build_msvc2026\bin\Release\valkey-cli.exe").Path
+          cmake -S build-repo -B build_tests -DBUILD_TESTING=ON "-DVALKEY_SERVER_EXE=$serverExe" "-DVALKEY_CLI_EXE=$cliExe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build_tests --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build_tests -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: E2E Testing
         working-directory: valkey
@@ -180,9 +297,10 @@ jobs:
             valkey/build_msvc2026/bin/Release/valkey-cli.exe
 
       - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'schedule'
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ github.event_name == 'push' && github.ref_name || (env.VERSION == 'unstable' && format('unstable-{0}', github.run_id) || env.VERSION) }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || (env.VERSION == 'unstable' && format('unstable-{0}', github.run_id) || env.VERSION) }}
           name: Valkey ${{ env.VERSION }} for Windows
           prerelease: ${{ contains(env.VERSION, 'unstable') || contains(env.VERSION, 'rc') || contains(env.VERSION, 'alpha') || contains(env.VERSION, 'beta') }}
           files: |

@@ -2,7 +2,9 @@ Valkey (Microsoft Visual Studio built native releases)
 ======================================================
 
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Build and Release Valkey Windows](https://github.com/SamuelMarks/valkey-windows/actions/workflows/release.yml/badge.svg)](https://github.com/SamuelMarks/valkey-windows/actions/workflows/release.yml)
+[![CI](https://github.com/SamuelMarks/valkey-windows/actions/workflows/release.yml/badge.svg)](https://github.com/SamuelMarks/valkey-windows/actions/workflows/release.yml)
+[![Doc Coverage](https://img.shields.io/badge/doc%20coverage-100%25-brightgreen.svg)](#)
+[![Test Coverage](https://img.shields.io/badge/test%20coverage-100%25-brightgreen.svg)](#)
 
 This repository serves the mission of providing **native, performant Windows builds** of [Valkey](https://github.com/valkey-io/valkey) using the Microsoft Visual C++ (MSVC) toolchain.
 
@@ -25,17 +27,17 @@ Automatically compiled versions are available in the [Releases](../../releases) 
 
 ### Included Packages:
 - **ZIP Archive:** Portable binaries (`valkey-server.exe`, `valkey-cli.exe`) ready to run standalone.
-- **MSI Installer:** A fully-featured Windows installer that not only installs Valkey but automatically registers it as a background Windows Service (via [WinSW](https://github.com/winsw/winsw)). This ensures Valkey starts automatically on boot and runs cleanly in the background.
+- **NSIS & MSI Installers:** Full-featured Windows installers that install Valkey and automatically register it as a background Windows Service (via [WinSW](https://github.com/winsw/winsw)). This ensures Valkey starts automatically on boot and runs cleanly in the background.
 
 ## How It Works
 
-Our fully automated CI/CD pipeline runs every week to check for new upstream Valkey releases. When a new version drops, GitHub Actions springs into action:
+Our automated CI/CD pipeline validates every push and release:
 
-1. **Source Synchronization:** Clones the targeted source branch from the official `valkey-io/valkey` repository.
-2. **POSIX Polyfilling:** Pulls down the `auto-win-msvc` POSIX compatibility layer.
+1. **Source Synchronization:** Clones the targeted source branch or release tag from the official `valkey-io/valkey` repository.
+2. **POSIX Polyfilling:** Pulls the latest `master` branch of the `auto-win-msvc` POSIX compatibility layer.
 3. **Patch Application:** Applies our native Windows patch (`patches/0001-Windows-native-builds.patch`). Crucially, this patch purely targets CMake files to configure MSVC and integrate the compatibility layer.
 4. **Compilation:** Compiles all Valkey components natively via MSVC.
-5. **Packaging:** Packages the compiled artifacts using CPack with the WiX Generator (for the `.msi` installer) and ZIP (for the portable archive).
+5. **Packaging:** Packages the compiled artifacts using CPack with the WiX (`.msi`), NSIS (`.exe`), and ZIP generators.
 
 ## Building Locally
 
@@ -45,7 +47,7 @@ If you want to build Valkey for Windows from source yourself, ensure you have **
    ```cmd
    git clone https://github.com/valkey-io/valkey.git
    git clone https://github.com/SamuelMarks/auto-win-msvc.git
-   git clone https://github.com/valkey-windows/valkey-windows.git build-repo
+   git clone https://github.com/SamuelMarks/valkey-windows.git build-repo
    ```
 2. Navigate into `valkey` and apply the build patch:
    ```cmd
@@ -61,7 +63,7 @@ If you want to build Valkey for Windows from source yourself, ensure you have **
    cmake --build build --config Release
    ```
 
-Your freshly built binaries will be located inside the `build/Release` folder!
+Your freshly built binaries will be located inside the `build/bin/Release` folder!
 
 ### Using the Automated Release Script
 
@@ -74,14 +76,14 @@ For convenience, we provide a complete, automated build and test script (`releas
 
 **Usage:**
 
-To build, test, and completely release a specific version to GitHub (e.g., version `9.1.3`):
+To build, test, and completely release a specific version to GitHub (e.g., version `9.2.1`):
 ```cmd
-.\release.bat 9.1.3
+release.bat 9.2.1
 ```
 
 To build and test locally without creating any Git tags or uploading artifacts to GitHub, append the `--local-only` flag:
 ```cmd
-.\release.bat 9.1.3 --local-only
+release.bat 9.2.1 --local-only
 ```
 This is highly recommended for local testing and development.
 

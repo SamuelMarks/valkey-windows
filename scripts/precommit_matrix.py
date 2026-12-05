@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-Pre-commit build and test runner for MSVC / Wine cross-compilation environments.
+"""Pre-commit build and test runner for MSVC / Wine cross-compilation environments.
 
 Provides multi-platform automation for building and testing Valkey Windows artifacts:
 - Uses native MSVC toolchain if running on Windows.
@@ -8,78 +7,90 @@ Provides multi-platform automation for building and testing Valkey Windows artif
 - Gracefully skips if required toolchains are not available.
 """
 
+from __future__ import annotations
+
 import os
 import shutil
 import subprocess
 import sys
-
-# Strip git environment variables that are set by pre-commit hooks
-for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]:
-    if key in os.environ:
-        del os.environ[key]
+from collections.abc import Mapping, MutableMapping, Sequence
 
 
-def is_tool(name):
-    """
-    Check if an executable tool is available in PATH.
+def sanitize_git_env(environ: MutableMapping[str, str] | None = None) -> None:
+    """Remove pre-commit Git index/worktree overrides from an environment mapping.
 
     Args:
-        name (str): The name or path of the executable.
-
-    Returns:
-        bool: True if available, False otherwise.
+        environ: Mutable environment mapping to sanitize. Defaults to ``os.environ``.
     """
-    return shutil.which(name) is not None
+    target_env: MutableMapping[str, str] = os.environ if environ is None else environ
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        if key in target_env:
+            del target_env[key]
 
 
-def run_cmd(cmd, cwd=None, env=None, check=True):
-    """
-    Execute a subprocess command with logging and error handling.
+sanitize_git_env()
+
+
+def is_tool(name: str, path: str | None = None) -> bool:
+    """Check if an executable tool is available on ``PATH``.
 
     Args:
-        cmd (list[str]): The command and arguments to execute.
-        cwd (str, optional): Working directory for the subprocess.
-        env (dict, optional): Environment variables mapping.
-        check (bool): Whether to exit on non-zero process return code.
+        name: The name or path of the executable.
+        path: Optional ``PATH`` search string override.
 
     Returns:
-        subprocess.CompletedProcess: Result of the executed process.
+        ``True`` if the executable is found, ``False`` otherwise.
     """
-    print(f"Running: {' '.join(cmd)}")
+    return shutil.which(name, path=path) is not None
+
+
+def run_cmd(
+    cmd: Sequence[str],
+    cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a subprocess command with logging and error handling.
+
+    Args:
+        cmd: The command and arguments to execute.
+        cwd: Working directory for the subprocess.
+        env: Environment variables mapping.
+        check: Whether to exit the process on a non-zero return code.
+
+    Returns:
+        Completed process result of the executed command.
+    """
+    cmd_list = list(cmd)
+    print(f"Running: {' '.join(cmd_list)}")
     try:
-        result = subprocess.run(cmd, cwd=cwd, env=env, text=True)
+        result = subprocess.run(cmd_list, cwd=cwd, env=env, text=True, check=False)
     except FileNotFoundError:
-        print(f"Command not found: {cmd[0]}")
+        print(f"Command not found: {cmd_list[0]}")
         if check:
             sys.exit(1)
-        else:
-            class DummyResult:
-                """Stub result object when executable is missing."""
-                returncode = 127
-            return DummyResult()
+        return subprocess.CompletedProcess(args=cmd_list, returncode=127)
 
     if check and result.returncode != 0:
-        print(f"Command failed with exit code {result.returncode}: {' '.join(cmd)}")
+        print(f"Command failed with exit code {result.returncode}: {' '.join(cmd_list)}")
         sys.exit(result.returncode)
     return result
 
 
-def has_native_msvc():
-    """
-    Check if the native MSVC compiler (cl.exe) is available on Windows.
+def has_native_msvc() -> bool:
+    """Check if the native MSVC compiler (``cl.exe``) is available on Windows.
 
     Returns:
-        bool: True if on Windows and cl.exe is available, False otherwise.
+        ``True`` if running on Windows and ``cl.exe`` is on ``PATH``, ``False`` otherwise.
     """
     return os.name == "nt" and is_tool("cl.exe")
 
 
-def get_msvc_wine_env():
-    """
-    Detect and prepare the Wine MSVC environment on POSIX platforms.
+def get_msvc_wine_env() -> tuple[str, dict[str, str]] | None:
+    """Detect and prepare the Wine MSVC environment on POSIX platforms.
 
     Returns:
-        tuple[str, dict[str, str]] | None: Tuple of (msvc_path, env) or None if not found.
+        Tuple of ``(msvc_path, env)`` when Wine and MSVC are available, or ``None``.
     """
     if os.name == "nt" or not is_tool("wine"):
         return None
@@ -101,7 +112,6 @@ def get_msvc_wine_env():
     if not msvc_path or not os.path.exists(msvc_path):
         return None
 
-    # Check for binary path
     bin_x64 = os.path.join(msvc_path, "bin", "x64")
     if not os.path.exists(bin_x64):
         alt_bin = os.path.join(msvc_path, "opt", "msvc", "bin", "x64")
@@ -119,20 +129,30 @@ def get_msvc_wine_env():
     env["WINE_AUTO_INSTALL"] = "0"
     env["MVK_CONFIG_LOG_LEVEL"] = "0"
 
-    # Start wineserver and initialize wineboot if available
     if is_tool("wineserver"):
-        subprocess.run(["wineserver", "-p"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(["wine", "wineboot"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ["wineserver", "-p"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        subprocess.run(
+            ["wine", "wineboot"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
 
     return msvc_path, env
 
 
-def find_cmake_source_dir():
-    """
-    Locate the root or tests CMake source directory.
+def find_cmake_source_dir() -> str | None:
+    """Locate the root or ``tests`` CMake source directory.
 
     Returns:
-        str | None: Directory containing CMakeLists.txt or None if not found.
+        Directory containing ``CMakeLists.txt``, or ``None`` if not found.
     """
     if os.path.exists("CMakeLists.txt"):
         return "."
@@ -141,16 +161,16 @@ def find_cmake_source_dir():
     return None
 
 
-def run_build(toolchain=None):
-    """
-    Build the project with MSVC (native on Windows, Wine on POSIX).
+def run_build(toolchain: str | None = None) -> int:
+    """Build the project with MSVC (native on Windows, Wine on POSIX).
 
     Args:
-        toolchain (str, optional): Toolchain override name. Defaults to None.
+        toolchain: Optional toolchain override identifier.
 
     Returns:
-        int: Exit status code (0 for success or graceful skip).
+        Exit status code (``0`` for success or graceful skip).
     """
+    _ = toolchain
     cmake_src = find_cmake_source_dir()
     if not cmake_src:
         print("No CMakeLists.txt found. Skipping build.")
@@ -163,52 +183,61 @@ def run_build(toolchain=None):
 
         build_dir = "build_msvc"
         os.makedirs(build_dir, exist_ok=True)
-        run_cmd([
-            "cmake", "-S", cmake_src, "-B", build_dir,
-            "-DCMAKE_BUILD_TYPE=Debug",
-            "-DBUILD_TESTING=ON"
-        ])
+        run_cmd(
+            [
+                "cmake",
+                "-S",
+                cmake_src,
+                "-B",
+                build_dir,
+                "-DCMAKE_BUILD_TYPE=Debug",
+                "-DBUILD_TESTING=ON",
+            ]
+        )
         run_cmd(["cmake", "--build", build_dir, "--config", "Debug"])
         return 0
 
-    # Non-Windows POSIX platform: Build via Wine
     wine_info = get_msvc_wine_env()
     if not wine_info:
         print("Wine or MSVC Wine toolchain not found on this platform. Skipping build.")
         return 0
 
-    msvc_path, env = wine_info
+    _msvc_path, env = wine_info
     build_dir = "build_msvc_wine"
     os.makedirs(build_dir, exist_ok=True)
 
     cmake_args = [
-        "cmake", "-S", cmake_src, "-B", build_dir,
+        "cmake",
+        "-S",
+        cmake_src,
+        "-B",
+        build_dir,
         "-DCMAKE_BUILD_TYPE=Debug",
         "-DCMAKE_SYSTEM_NAME=Windows",
         "-DCMAKE_C_COMPILER=cl",
         "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
         "-DCMAKE_CROSSCOMPILING_EMULATOR=wine",
         "-DBUILD_TESTING=ON",
-        "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL"
+        "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL",
     ]
-    if is_tool("cl"):
-        cmake_args.extend(["-DCMAKE_CXX_COMPILER=cl"])
+    if is_tool("cl", path=env.get("PATH")):
+        cmake_args.append("-DCMAKE_CXX_COMPILER=cl")
 
     run_cmd(cmake_args, env=env)
     run_cmd(["cmake", "--build", build_dir, "--config", "Debug"], env=env)
     return 0
 
 
-def run_test(toolchain=None):
-    """
-    Execute tests using CTest (native MSVC on Windows, Wine on POSIX).
+def run_test(toolchain: str | None = None) -> int:
+    """Execute tests using CTest (native MSVC on Windows, Wine on POSIX).
 
     Args:
-        toolchain (str, optional): Toolchain override name. Defaults to None.
+        toolchain: Optional toolchain override identifier.
 
     Returns:
-        int: Exit status code (0 for success or graceful skip).
+        Exit status code (``0`` for success or graceful skip).
     """
+    _ = toolchain
     if os.name == "nt":
         build_dir = "build_msvc"
         if not os.path.exists(build_dir):
@@ -218,7 +247,6 @@ def run_test(toolchain=None):
         run_cmd(["ctest", "-C", "Debug", "--output-on-failure"], cwd=build_dir)
         return 0
 
-    # Non-Windows POSIX platform: Test via Wine
     build_dir = "build_msvc_wine"
     if not os.path.exists(build_dir):
         print(f"Build directory {build_dir} not found. Skipping test.")
@@ -239,7 +267,7 @@ def run_test(toolchain=None):
         f"{msvc_path}/bin/x64",
     ]
 
-    for root, dirs, files in os.walk(msvc_path):
+    for root, _dirs, _files in os.walk(msvc_path):
         if "debug_nonredist" in root and "x64" in root:
             winepath_entries.append(root)
         elif "Windows Kits" in root and "x64" in root and "ucrt" in root:
@@ -252,13 +280,8 @@ def run_test(toolchain=None):
     return 0
 
 
-def main():
-    """
-    Main CLI entry point for precommit build and test operations.
-
-    Returns:
-        int: Exit code of the requested action.
-    """
+def main() -> None:
+    """Parse CLI arguments and dispatch ``build`` or ``test`` matrix jobs."""
     if len(sys.argv) < 2:
         print("Usage: python scripts/precommit_matrix.py [build|test] [toolchain]")
         sys.exit(1)

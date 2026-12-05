@@ -1,6 +1,13 @@
 @echo off
 setlocal enabledelayedexpansion
 
+:: ============================================================================
+:: release.bat - Automated Native MSVC Build, Packaging, Test & Release Script
+::
+:: Usage:
+::   release.bat <tag_or_branch> [--local-only] [--hash <git_hash>]
+:: ============================================================================
+
 if "%~1"=="" (
     echo Usage: %0 ^<tag_or_branch^> [--local-only] [--hash ^<git_hash^>]
     exit /b 1
@@ -12,12 +19,12 @@ set VALKEY_HASH=
 
 :parse_args
 if "%~1"=="" goto validate_args
-if "%~1"=="--local-only" (
+if /i "%~1"=="--local-only" (
     set LOCAL_ONLY=1
     shift
     goto parse_args
 )
-if "%~1"=="--hash" (
+if /i "%~1"=="--hash" (
     set VALKEY_HASH=%~2
     shift
     shift
@@ -25,9 +32,6 @@ if "%~1"=="--hash" (
 )
 if "!VALKEY_REF!"=="" (
     set VALKEY_REF=%~1
-) else (
-    echo Usage: %0 ^<tag_or_branch^> [--local-only] [--hash ^<git_hash^>]
-    exit /b 1
 )
 shift
 goto parse_args
@@ -70,64 +74,32 @@ if errorlevel 1 (
 )
 
 echo ==============================================
-echo 1. Configuring and Building with MSVC 2026
+echo 1. Configuring and Building with MSVC
 echo ==============================================
 
-if not exist auto-win-msvc (
-    git clone https://github.com/SamuelMarks/auto-win-msvc.git auto-win-msvc
+if exist ..\auto-win-msvc\CMakeLists.txt (
+    echo Using sibling ..\auto-win-msvc checkout...
+) else if exist auto-win-msvc\.git (
+    echo Updating auto-win-msvc to latest master...
+    git -C auto-win-msvc checkout master
+    git -C auto-win-msvc pull --ff-only origin master
+) else (
+    git clone --branch master https://github.com/SamuelMarks/auto-win-msvc.git auto-win-msvc
 )
-
-echo Fixing auto-win-msvc compatibility issues...
-cmake -P patch_auto_win_msvc.cmake
-
 
 cd valkey
 
-if "!VALKEY_REF!"=="unstable" (
-    echo Updating version for unstable...
-    powershell -Command "(Get-Content src\version.h) -replace '255.255.255', '0.0.0' | Set-Content src\version.h"
-)
-
 echo Applying patch...
-git apply --ignore-whitespace --recount ..\patches\0001-Windows-native-builds.patch
+git apply --ignore-whitespace ..\patches\0001-Windows-native-builds.patch
 if errorlevel 1 (
     echo Failed to apply patch
     exit /b 1
 )
 
-echo Preparing Windows Service Wrapper...
-powershell -Command "Invoke-WebRequest -Uri 'https://github.com/winsw/winsw/releases/download/v3.0.0-alpha.11/WinSW-x64.exe' -OutFile 'valkey-service.exe'"
+echo Downloading WinSW for Windows Service support...
+powershell -Command "Invoke-WebRequest -Uri 'https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe' -OutFile 'valkey-service.exe'"
 copy /y "..\packaging\valkey-service.xml" "valkey-service.xml"
-
-echo Configuring CPack...
 copy /y COPYING COPYING.txt
-echo. >> CMakeLists.txt
-echo if(WIN32) >> CMakeLists.txt
-echo     install(FILES valkey.conf DESTINATION bin COMPONENT valkey) >> CMakeLists.txt
-echo     install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/valkey-service.exe" DESTINATION bin COMPONENT valkey) >> CMakeLists.txt
-echo     install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/valkey-service.xml" DESTINATION bin COMPONENT valkey) >> CMakeLists.txt
-echo endif() >> CMakeLists.txt
-echo file(WRITE "${CMAKE_BINARY_DIR}/posix_stubs/sys/epoll.h" "#include <linux-epoll.h>\n") >> CMakeLists.txt
-
-echo $cpack = @' > patch_cpack.ps1
-echo if(WIN32) >> patch_cpack.ps1
-echo     set(CPACK_GENERATOR "WIX;ZIP;NSIS") >> patch_cpack.ps1
-echo     set(CPACK_PACKAGE_NAME "Valkey") >> patch_cpack.ps1
-echo     set(CPACK_PACKAGE_VENDOR "Valkey") >> patch_cpack.ps1
-echo     set(CPACK_WIX_PATCH_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../packaging/wix_patch.xml") >> patch_cpack.ps1
-echo     set(CPACK_WIX_UPGRADE_GUID "68097E99-AC62-42B7-B0E3-02FE50FBB6CB") >> patch_cpack.ps1
-echo     set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS "ExecWait '\\\"$INSTDIR\\\\bin\\\\valkey-service.exe\\\" install'\nExecWait '\\\"$INSTDIR\\\\bin\\\\valkey-service.exe\\\" start'") >> patch_cpack.ps1
-echo     set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS "ExecWait '\\\"$INSTDIR\\\\bin\\\\valkey-service.exe\\\" stop'\nExecWait '\\\"$INSTDIR\\\\bin\\\\valkey-service.exe\\\" uninstall'") >> patch_cpack.ps1
-echo     set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_SOURCE_DIR}/COPYING.txt") >> patch_cpack.ps1
-echo endif() >> patch_cpack.ps1
-echo include(CPack) >> patch_cpack.ps1
-echo '@ >> patch_cpack.ps1
-echo $txt = Get-Content cmake\Modules\Packaging.cmake -Raw >> patch_cpack.ps1
-echo $old = [regex]::Match($txt, 'include\(CPack\)').Value >> patch_cpack.ps1
-echo $txt = $txt.Replace($old, $cpack) >> patch_cpack.ps1
-echo $txt ^| Set-Content cmake\Modules\Packaging.cmake >> patch_cpack.ps1
-
-powershell -ExecutionPolicy Bypass -File patch_cpack.ps1
 
 echo Running CMake...
 cmake -S . -B %BUILD_DIR%

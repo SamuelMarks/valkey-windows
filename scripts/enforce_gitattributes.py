@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""
-Enforce line endings and encoding based on .gitattributes.
+"""Enforce line endings and encoding based on ``.gitattributes``.
 
-This script parses git attributes using `git check-attr` to verify and optionally
+This script parses git attributes using ``git check-attr`` to verify and optionally
 fix line endings (LF vs CRLF) and text file encodings (e.g. UTF-8 without BOM or
-custom working-tree-encoding) across tracked files.
+custom ``working-tree-encoding``) across tracked files.
 """
+
+from __future__ import annotations
 
 import argparse
 import os
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 
 CRLF = bytes([13, 10])
 LF = bytes([10])
@@ -18,12 +20,11 @@ CR = bytes([13])
 UTF8_BOM = bytes([0xEF, 0xBB, 0xBF])
 
 
-def get_tracked_files():
-    """
-    Retrieve all tracked files in the current git repository.
+def get_tracked_files() -> list[str]:
+    """Retrieve all tracked files in the current git repository.
 
     Returns:
-        list[str]: A list of tracked file paths relative to repository root.
+        Tracked file paths relative to the repository root.
     """
     try:
         output = subprocess.check_output(["git", "ls-files"], text=True)
@@ -32,27 +33,33 @@ def get_tracked_files():
         return []
 
 
-def query_git_attributes(file_paths):
-    """
-    Query git attributes for a list of file paths.
+def query_git_attributes(file_paths: Sequence[str]) -> dict[str, dict[str, str]]:
+    """Query git attributes for a sequence of file paths.
 
     Args:
-        file_paths (list[str]): List of relative file paths to check.
+        file_paths: Relative file paths to inspect with ``git check-attr``.
 
     Returns:
-        dict[str, dict[str, str]]: Mapping from file path to attribute dictionary
-                                   containing keys 'text', 'eol', and 'working-tree-encoding'.
+        Mapping from file path to attribute dictionary containing keys ``text``,
+        ``eol``, and ``working-tree-encoding``.
     """
-    attrs = {f: {"text": "unspecified", "eol": "unspecified", "working-tree-encoding": "unspecified"} for f in file_paths}
+    attrs: dict[str, dict[str, str]] = {
+        f: {
+            "text": "unspecified",
+            "eol": "unspecified",
+            "working-tree-encoding": "unspecified",
+        }
+        for f in file_paths
+    }
     if not file_paths:
         return attrs
 
-    # Batch queries to avoid argument length limits
     batch_size = 500
-    for i in range(0, len(file_paths), batch_size):
-        batch = file_paths[i:i + batch_size]
+    path_list = list(file_paths)
+    for i in range(0, len(path_list), batch_size):
+        batch = path_list[i : i + batch_size]
         try:
-            cmd = ["git", "check-attr", "text", "eol", "working-tree-encoding", "--"] + batch
+            cmd = ["git", "check-attr", "text", "eol", "working-tree-encoding", "--", *batch]
             proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
             for line in proc.stdout.splitlines():
                 parts = line.split(": ")
@@ -66,49 +73,49 @@ def query_git_attributes(file_paths):
     return attrs
 
 
-def is_binary_content(raw_bytes):
-    """
-    Check if byte content appears to be binary by detecting NULL bytes.
+def is_binary_content(raw_bytes: bytes) -> bool:
+    """Check if byte content appears to be binary by detecting NUL bytes.
 
     Args:
-        raw_bytes (bytes): The raw file bytes to inspect.
+        raw_bytes: Raw file bytes to inspect.
 
     Returns:
-        bool: True if binary content is detected, False otherwise.
+        ``True`` if NUL bytes are present, ``False`` otherwise.
     """
     return b"\x00" in raw_bytes
 
 
-def normalize_line_endings(raw_bytes, target_eol):
-    """
-    Convert all line endings in raw_bytes to the target line ending.
+def normalize_line_endings(raw_bytes: bytes, target_eol: str) -> bytes:
+    """Convert all line endings in ``raw_bytes`` to the requested target ending.
 
     Args:
-        raw_bytes (bytes): The raw bytes of the file.
-        target_eol (str): Either 'crlf' or 'lf'.
+        raw_bytes: Raw bytes of the file.
+        target_eol: Target line ending style (``'crlf'`` or ``'lf'``).
 
     Returns:
-        bytes: Converted bytes with normalized line endings.
+        Converted bytes with normalized line endings.
     """
-    # First normalize all line breaks (CRLF and CR) to LF
     content = raw_bytes.replace(CRLF, LF).replace(CR, LF)
     if target_eol == "crlf":
         return content.replace(LF, CRLF)
     return content
 
 
-def inspect_and_fix_file(file_path, file_attrs, fix=False):
-    """
-    Inspect a single file for line ending and encoding compliance.
+def inspect_and_fix_file(
+    file_path: str,
+    file_attrs: Mapping[str, str],
+    fix: bool = False,
+) -> tuple[bool, list[str]]:
+    """Inspect a single file for line ending and encoding compliance.
 
     Args:
-        file_path (str): Path to the file.
-        file_attrs (dict[str, str]): Git attributes for the file.
-        fix (bool): If True, automatically modifies the file to fix violations.
+        file_path: Path to the file to inspect.
+        file_attrs: Git attributes mapping for ``file_path``.
+        fix: When ``True``, rewrite ``file_path`` in-place to repair violations.
 
     Returns:
-        tuple[bool, list[str]]: (passed, issues) where passed is True if compliant,
-                                and issues contains description strings of any issues.
+        Tuple ``(passed, issues)`` where ``passed`` indicates compliance without
+        in-place rewrites and ``issues`` lists human-readable diagnostics.
     """
     if not os.path.isfile(file_path):
         return True, []
@@ -116,7 +123,6 @@ def inspect_and_fix_file(file_path, file_attrs, fix=False):
     with open(file_path, "rb") as f:
         raw_bytes = f.read()
 
-    # Skip empty files
     if not raw_bytes:
         return True, []
 
@@ -124,39 +130,29 @@ def inspect_and_fix_file(file_path, file_attrs, fix=False):
     eol_attr = file_attrs.get("eol", "unspecified")
     encoding_attr = file_attrs.get("working-tree-encoding", "unspecified")
 
-    # If text is explicitly unset, treat as binary
     if text_attr == "unset":
         return True, []
 
-    # If text is auto/unspecified, verify if it's binary
     if text_attr != "set" and is_binary_content(raw_bytes):
         return True, []
 
-    issues = []
+    issues: list[str] = []
     modified_bytes = raw_bytes
 
-    # 1. Encoding check
     expected_encoding = "utf-8" if encoding_attr == "unspecified" else encoding_attr.lower()
 
-    # Check for UTF-8 Byte Order Mark (BOM) when using default UTF-8
     if expected_encoding == "utf-8" and modified_bytes.startswith(UTF8_BOM):
         issues.append("Unexpected UTF-8 BOM detected")
         if fix:
-            modified_bytes = modified_bytes[len(UTF8_BOM):]
+            modified_bytes = modified_bytes[len(UTF8_BOM) :]
 
     try:
         modified_bytes.decode(expected_encoding)
-    except (UnicodeDecodeError, LookupError) as e:
-        issues.append(f"Encoding violation: cannot decode as {expected_encoding} ({e})")
-        # Cannot fix unknown decoding issues automatically
+    except (UnicodeDecodeError, LookupError) as exc:
+        issues.append(f"Encoding violation: cannot decode as {expected_encoding} ({exc})")
         return False, issues
 
-    # 2. Line ending check
-    # Expected line ending determination:
-    # Explicit eol=crlf -> CRLF
-    # Explicit eol=lf -> LF
-    # eol=unspecified and text in (set, auto) -> LF (default git repo normalization)
-    target_eol = None
+    target_eol: str | None = None
     if eol_attr == "crlf":
         target_eol = "crlf"
     elif eol_attr == "lf":
@@ -164,7 +160,7 @@ def inspect_and_fix_file(file_path, file_attrs, fix=False):
     elif text_attr in ("set", "auto"):
         target_eol = "lf"
 
-    if target_eol:
+    if target_eol is not None:
         crlf_count = modified_bytes.count(CRLF)
         total_lf = modified_bytes.count(LF)
         total_cr = modified_bytes.count(CR)
@@ -173,14 +169,19 @@ def inspect_and_fix_file(file_path, file_attrs, fix=False):
 
         if target_eol == "crlf":
             if bare_lf > 0 or bare_cr > 0:
-                issues.append(f"Line ending violation: expected CRLF but found {bare_lf} bare LF / {bare_cr} bare CR")
+                issues.append(
+                    "Line ending violation: expected CRLF "
+                    f"but found {bare_lf} bare LF / {bare_cr} bare CR"
+                )
                 if fix:
                     modified_bytes = normalize_line_endings(modified_bytes, "crlf")
-        elif target_eol == "lf":
-            if crlf_count > 0 or bare_cr > 0:
-                issues.append(f"Line ending violation: expected LF but found {crlf_count} CRLF / {bare_cr} bare CR")
-                if fix:
-                    modified_bytes = normalize_line_endings(modified_bytes, "lf")
+        elif crlf_count > 0 or bare_cr > 0:
+            issues.append(
+                "Line ending violation: expected LF "
+                f"but found {crlf_count} CRLF / {bare_cr} bare CR"
+            )
+            if fix:
+                modified_bytes = normalize_line_endings(modified_bytes, "lf")
 
     if fix and modified_bytes != raw_bytes:
         with open(file_path, "wb") as f:
@@ -191,15 +192,14 @@ def inspect_and_fix_file(file_path, file_attrs, fix=False):
     return passed, issues
 
 
-def main(argv=None):
-    """
-    Entry point for line endings and encoding verification.
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run CLI line-ending and encoding verification across target files.
 
     Args:
-        argv (list[str], optional): Command line arguments. Defaults to sys.argv[1:].
+        argv: Optional CLI argument sequence. Defaults to ``sys.argv[1:]``.
 
     Returns:
-        int: 0 if all files comply, 1 if any violations were found or fixed.
+        ``0`` if all inspected files comply, ``1`` if violations were detected or fixed.
     """
     parser = argparse.ArgumentParser(
         description="Enforce line endings and encoding based on .gitattributes."
@@ -226,8 +226,8 @@ def main(argv=None):
         help="Files to check. If omitted, all tracked files are checked.",
     )
 
-    args = parser.parse_args(argv)
-    files = args.files or get_tracked_files()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    files: list[str] = args.files or get_tracked_files()
 
     if not files:
         if args.verbose:

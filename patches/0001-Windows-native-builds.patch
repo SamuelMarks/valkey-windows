@@ -1,10 +1,9 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 3c7c1b8a3..e64a32c8f 100644
+index a39fec6..dc23112 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -1,7 +1,10 @@
--cmake_minimum_required(VERSION 3.10)
-+cmake_minimum_required(VERSION 3.24)
+ cmake_minimum_required(VERSION 3.24)
 +if(POLICY CMP0141)
 +    cmake_policy(SET CMP0141 NEW)
 +endif()
@@ -15,7 +14,7 @@ index 3c7c1b8a3..e64a32c8f 100644
      # Force clang compiler on macOS
      find_program(CLANGPP "clang++")
      find_program(CLANG "clang")
-@@ -18,15 +21,402 @@ option(BUILD_UNIT_GTESTS "Build valkey-unit-gtests" OFF)
+@@ -19,15 +22,420 @@ option(BUILD_UNIT_GTESTS "Build valkey-unit-gtests" OFF)
  option(BUILD_TEST_MODULES "Build all test modules" OFF)
  option(BUILD_EXAMPLE_MODULES "Build example modules" OFF)
  
@@ -31,16 +30,25 @@ index 3c7c1b8a3..e64a32c8f 100644
 +if(MSVC)
 +    include(FetchContent)
 +    set(AUTO_WIN_MSVC_BUILD_TESTING OFF CACHE BOOL "Disable auto-win-msvc tests" FORCE)
-+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../auto-win-msvc")
++    set(AUTO_WIN_MSVC_CRT "Shared" CACHE STRING "Use shared CRT to match Valkey" FORCE)
++    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../auto-win-msvc/CMakeLists.txt")
++        FetchContent_Declare(
++            auto_win_msvc
++            SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../auto-win-msvc"
++            EXCLUDE_FROM_ALL
++        )
++    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../auto-win-msvc/CMakeLists.txt")
 +        FetchContent_Declare(
 +            auto_win_msvc
 +            SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../auto-win-msvc"
++            EXCLUDE_FROM_ALL
 +        )
 +    else()
 +        FetchContent_Declare(
 +            auto_win_msvc
 +            GIT_REPOSITORY https://github.com/SamuelMarks/auto-win-msvc.git
 +            GIT_TAG        master
++            EXCLUDE_FROM_ALL
 +        )
 +    endif()
 +    FetchContent_MakeAvailable(auto_win_msvc)
@@ -59,6 +67,7 @@ index 3c7c1b8a3..e64a32c8f 100644
 +#define NOGDI
 +#define __attribute__(...)
 +#define __attribute(...)
++#define __thread __declspec(thread)
 +#undef LoadString
 +#undef ERROR
 +#undef WORD
@@ -174,26 +183,18 @@ index 3c7c1b8a3..e64a32c8f 100644
 +static inline uint64_t __builtin_bswap64(uint64_t x) { return _byteswap_uint64(x); }
 +#define random rand
 +#define srandom srand
-+static inline char* strndup(const char *s, size_t n) {
-+    size_t len = 0;
-+    while (len < n && s[len] != '\0') len++;
-+    char *new_s = (char*)malloc(len + 1);
-+    if (new_s == NULL) return NULL;
-+    memcpy(new_s, s, len);
-+    new_s[len] = '\0';
-+    return new_s;
-+}
-+static inline int mkstemp(char *tmpl) {
-+    if (_mktemp_s(tmpl, strlen(tmpl) + 1) != 0) return -1;
-+    return _open(tmpl, _O_RDWR | _O_CREAT | _O_EXCL, _S_IREAD | _S_IWRITE);
-+}
++#if defined(_M_X64) || defined(_M_IX86)
++#include <xmmintrin.h>
++#define __builtin_prefetch(addr, ...) _mm_prefetch((const char *)(addr), _MM_HINT_T0)
++#else
++#define __builtin_prefetch(addr, ...) ((void)(addr))
++#endif
++static inline int __builtin_cpu_supports(const char *feature) { (void)feature; return 0; }
 +#define ftello _ftelli64
++#define fseeko _fseeki64
 +static inline char *ctime_r(const time_t *timep, char *buf) {
 +    ctime_s(buf, 26, timep);
 +    return buf;
-+}
-+static inline int unsetenv(const char *name) {
-+    return _putenv_s(name, "");
 +}
 +#define read posix_read
 +#define _read posix_read
@@ -270,7 +271,6 @@ index 3c7c1b8a3..e64a32c8f 100644
 +    )
 +    target_include_directories(valkey_msvc_compat INTERFACE
 +        ${POSIX_EXTRA_DIRS}
-+        "${CMAKE_SOURCE_DIR}/src"
 +    )
 +    target_compile_definitions(valkey_msvc_compat INTERFACE
 +        HAVE_PIPE2=1
@@ -289,6 +289,7 @@ index 3c7c1b8a3..e64a32c8f 100644
 +        /wd4273
 +        /wd4005
 +        /wd4067
++        /wd5106
 +    )
 +
 +    file(READ src/server.c CONTENT)
@@ -302,16 +303,20 @@ index 3c7c1b8a3..e64a32c8f 100644
 +    file(READ src/hashtable.c CONTENT)
 +    string(REPLACE "void *samples[num_samples];" "void **samples = _alloca(sizeof(void*) * num_samples);" CONTENT "${CONTENT}")
 +    string(REPLACE "bucket *buckets[size];" "bucket **buckets = _alloca(sizeof(bucket*) * size);" CONTENT "${CONTENT}")
++    string(REPLACE "hashtableIncrementalFindState states[numkeys];" "hashtableIncrementalFindState *states = _alloca(sizeof(hashtableIncrementalFindState) * numkeys);" CONTENT "${CONTENT}")
 +    file(WRITE "${CMAKE_BINARY_DIR}/patched/src/hashtable.c" "${CONTENT}")
 +
 +    file(READ src/queues.c CONTENT)
++    string(REPLACE "inline void mpscInit" "void mpscInit" CONTENT "${CONTENT}")
 +    string(REPLACE "inline void spmcInit" "void spmcInit" CONTENT "${CONTENT}")
++    string(REPLACE "inline void spscInit" "void spscInit" CONTENT "${CONTENT}")
 +    file(WRITE "${CMAKE_BINARY_DIR}/patched/src/queues.c" "${CONTENT}")
 +
 +    file(READ src/networking.c CONTENT)
 +    string(REPLACE "struct iovec iov_arr[IOV_MAX];" "struct iovec *iov_arr = _alloca(sizeof(struct iovec) * IOV_MAX);" CONTENT "${CONTENT}")
 +    string(REPLACE "struct iovec iov_arr[iovmax];" "struct iovec *iov_arr = _alloca(sizeof(struct iovec) * iovmax);" CONTENT "${CONTENT}")
 +    string(REPLACE "char prefixes[iovmax / NUM_OF_IOV_PER_BULK_STR + 1][BULK_STR_LEN_PREFIX_MAX_SIZE];" "char (*prefixes)[BULK_STR_LEN_PREFIX_MAX_SIZE] = _alloca((iovmax / NUM_OF_IOV_PER_BULK_STR + 1) * BULK_STR_LEN_PREFIX_MAX_SIZE);" CONTENT "${CONTENT}")
++    string(REPLACE "char prefixes[iovmax / 2 + 1][BULK_STR_LEN_PREFIX_MAX_SIZE];" "char (*prefixes)[BULK_STR_LEN_PREFIX_MAX_SIZE] = _alloca((iovmax / 2 + 1) * BULK_STR_LEN_PREFIX_MAX_SIZE);" CONTENT "${CONTENT}")
 +    string(REPLACE "bufWriteMetadata buf_metadata[replyLen];" "bufWriteMetadata *buf_metadata = _alloca(sizeof(bufWriteMetadata) * replyLen);" CONTENT "${CONTENT}")
 +    string(REPLACE "hashtableIncrementalFindState key_incr_states[max_keys];" "hashtableIncrementalFindState *key_incr_states = _alloca(sizeof(hashtableIncrementalFindState) * max_keys);" CONTENT "${CONTENT}")
 +    file(WRITE "${CMAKE_BINARY_DIR}/patched/src/networking.c" "${CONTENT}")
@@ -391,6 +396,16 @@ index 3c7c1b8a3..e64a32c8f 100644
 +    string(REPLACE "char temp_filename[PATH_MAX];" "char *temp_filename = _alloca(4096);" CONTENT "${CONTENT}")
 +    file(WRITE "${CMAKE_BINARY_DIR}/patched/src/util.c" "${CONTENT}")
 +
++    file(READ src/zmalloc.c CONTENT)
++    string(REPLACE "__attribute__((aligned(CACHE_LINE_SIZE)))" "_Alignas(CACHE_LINE_SIZE)" CONTENT "${CONTENT}")
++    file(WRITE "${CMAKE_BINARY_DIR}/patched/src/zmalloc.c" "${CONTENT}")
++
++    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/fbtree.c")
++        file(READ src/fbtree.c CONTENT)
++        string(REPLACE "[static SCORE_SIZE]" "[SCORE_SIZE]" CONTENT "${CONTENT}")
++        file(WRITE "${CMAKE_BINARY_DIR}/patched/src/fbtree.c" "${CONTENT}")
++    endif()
++
 +    set(PATCHED_FILES
 +        "src/acl.c"
 +        "src/server.c"
@@ -405,6 +420,8 @@ index 3c7c1b8a3..e64a32c8f 100644
 +        "src/logreqres.c"
 +        "src/t_zset.c"
 +        "src/util.c"
++        "src/zmalloc.c"
++        "src/fbtree.c"
 +    )
 +endif()
  
@@ -424,7 +441,7 @@ index 3c7c1b8a3..e64a32c8f 100644
  add_subdirectory(src)
  add_subdirectory(tests)
  
-@@ -46,33 +436,43 @@ unset(BUILD_EXAMPLE_MODULES CACHE)
+@@ -47,33 +455,43 @@ unset(BUILD_EXAMPLE_MODULES CACHE)
  unset(USE_TLS CACHE)
  unset(DEBUG_FORCE_DEFRAG CACHE)
  
@@ -479,7 +496,6 @@ index 3c7c1b8a3..e64a32c8f 100644
 -copy_runtest_script("runtest-moduleapi")
 -copy_runtest_script("runtest-rdma")
 -copy_runtest_script("runtest-sentinel")
-\ No newline at end of file
 +        # Reconstruct the full script
 +        set(new_contents "${shebang_line}${insert_content}${script_body}")
 +        file(WRITE "${dst}" "${new_contents}")
@@ -493,14 +509,20 @@ index 3c7c1b8a3..e64a32c8f 100644
 +    copy_runtest_script("runtest-sentinel")
 +endif()
 diff --git a/cmake/Modules/Packaging.cmake b/cmake/Modules/Packaging.cmake
-index c7ed5c426..7bb89e5d9 100644
+index c7ed5c4..9f365a0 100644
 --- a/cmake/Modules/Packaging.cmake
 +++ b/cmake/Modules/Packaging.cmake
-@@ -23,22 +23,37 @@ if (DISTRO_NAME MATCHES ubuntu
+@@ -23,22 +23,43 @@ if (DISTRO_NAME MATCHES ubuntu
      set(CPACK_GENERATOR "DEB")
  endif ()
  
 +if(WIN32)
++    if(CPACK_PACKAGE_VERSION_MAJOR STREQUAL "255" AND CPACK_PACKAGE_VERSION_MINOR STREQUAL "255" AND CPACK_PACKAGE_VERSION_PATCH STREQUAL "255")
++        set(CPACK_PACKAGE_VERSION_MAJOR "0")
++        set(CPACK_PACKAGE_VERSION_MINOR "0")
++        set(CPACK_PACKAGE_VERSION_PATCH "0")
++        set(CPACK_PACKAGE_VERSION "0.0.0")
++    endif()
 +    set(CPACK_GENERATOR "WIX;ZIP;NSIS")
 +    set(CPACK_PACKAGE_NAME "Valkey")
 +    set(CPACK_PACKAGE_VENDOR "Valkey")
@@ -551,10 +573,10 @@ index c7ed5c426..7bb89e5d9 100644
 +    ln -sf \$1 \$2")
 +endif()
 diff --git a/cmake/Modules/ValkeySetup.cmake b/cmake/Modules/ValkeySetup.cmake
-index 4efefefe6..cf2a45f1c 100644
+index 236799d..ec98732 100644
 --- a/cmake/Modules/ValkeySetup.cmake
 +++ b/cmake/Modules/ValkeySetup.cmake
-@@ -29,34 +29,39 @@ set(VALKEY_SERVER_LDFLAGS "")
+@@ -29,7 +29,7 @@ set(VALKEY_SERVER_LDFLAGS "")
  # Helper functions & macros
  # ----------------------------------------------------
  macro (add_valkey_server_compiler_options value)
@@ -563,20 +585,7 @@ index 4efefefe6..cf2a45f1c 100644
  endmacro ()
  
  macro (add_valkey_server_linker_option value)
-     list(APPEND VALKEY_SERVER_LDFLAGS ${value})
- endmacro ()
- 
--macro (get_valkey_server_linker_option return_value)
--    list(JOIN VALKEY_SERVER_LDFLAGS " " ${value} ${return_value})
--endmacro ()
--
- set(IS_FREEBSD 0)
- if (CMAKE_SYSTEM_NAME MATCHES "^.*BSD$|DragonFly")
-     message(STATUS "Building for FreeBSD compatible system")
-     set(IS_FREEBSD 1)
--    include_directories("/usr/local/include")
-     add_valkey_server_compiler_options("-DUSE_BACKTRACE")
- endif ()
+@@ -50,13 +50,23 @@ endif ()
  
  # Helper function for creating symbolic link so that: link -> source
  macro (valkey_create_symlink source link)
@@ -607,7 +616,7 @@ index 4efefefe6..cf2a45f1c 100644
  endmacro ()
  
  # Install a binary
-@@ -73,33 +78,55 @@ endmacro ()
+@@ -73,6 +83,15 @@ endmacro ()
  # and `link_name`
  macro (valkey_build_and_install_bin target sources ld_flags libs link_name)
      add_executable(${target} ${sources})
@@ -617,49 +626,40 @@ index 4efefefe6..cf2a45f1c 100644
 +        "${CMAKE_SOURCE_DIR}/src/modules/lua"
 +    )
 +
-+    if (USE_JEMALLOC)
++    if (USE_JEMALLOC AND NOT USE_SYSTEM_JEMALLOC_LIB)
 +        target_include_directories(${target} PRIVATE "${CMAKE_SOURCE_DIR}/deps/jemalloc/include")
 +    endif ()
  
      if (USE_JEMALLOC
          OR USE_TCMALLOC
-         OR USE_TCMALLOC_MINIMAL)
-         # Using custom allocator
--        target_link_libraries(${target} ${ALLOCATOR_LIB})
-+        target_link_libraries(${target} PRIVATE ${ALLOCATOR_LIB})
+@@ -81,9 +100,10 @@ macro (valkey_build_and_install_bin target sources ld_flags libs link_name)
+         target_link_libraries(${target} PRIVATE ${ALLOCATOR_LIB})
      endif ()
  
 -    # Place this line last to ensure that ${ld_flags} is placed last on the linker line
--    target_link_libraries(${target} ${libs} ${ld_flags})
--    target_link_libraries(${target} valkey::valkey)
+-    target_link_libraries(${target} PRIVATE ${libs} ${ld_flags})
+-    target_link_libraries(${target} PRIVATE valkey::valkey)
 +    target_link_libraries(${target} PRIVATE ${libs} valkey::valkey)
 +    if (ld_flags)
 +        target_link_options(${target} PRIVATE ${ld_flags})
 +    endif ()
      if (USE_TLS)
          # Add required libraries needed for TLS
--        target_link_libraries(${target} OpenSSL::SSL valkey::valkey_tls)
-+        target_link_libraries(${target} PRIVATE OpenSSL::SSL valkey::valkey_tls)
-     endif ()
- 
-     if (USE_RDMA)
-         # Add required libraries needed for RDMA
--        target_link_libraries(${target} valkey::valkey_rdma)
-+        target_link_libraries(${target} PRIVATE valkey::valkey_rdma)
+         target_link_libraries(${target} PRIVATE OpenSSL::SSL valkey::valkey_tls)
+@@ -95,11 +115,23 @@ macro (valkey_build_and_install_bin target sources ld_flags libs link_name)
      endif ()
  
      if (IS_FREEBSD)
--        target_link_libraries(${target} execinfo)
 +        target_include_directories(${target} PRIVATE "/usr/local/include")
-+        target_link_libraries(${target} PRIVATE execinfo)
-+    endif ()
-+
-+    if (VALKEY_SERVER_CFLAGS)
-+        target_compile_options(${target} PRIVATE ${VALKEY_SERVER_CFLAGS})
+         target_link_libraries(${target} PRIVATE execinfo)
      endif ()
  
 -    # Enable all warnings + fail on warning
 -    target_compile_options(${target} PRIVATE -Werror -Wall)
++    if (VALKEY_SERVER_CFLAGS)
++        target_compile_options(${target} PRIVATE ${VALKEY_SERVER_CFLAGS})
++    endif ()
++
 +    if (MSVC)
 +        target_compile_options(${target} PRIVATE /W3)
 +        if (TARGET valkey_msvc_compat)
@@ -672,18 +672,7 @@ index 4efefefe6..cf2a45f1c 100644
  
      # Install cli tool and create a redis symbolic link
      valkey_install_bin(${target})
-@@ -169,10 +196,6 @@ if (BUILD_TLS)
-         find_package(OpenSSL REQUIRED)
-         message(STATUS "OpenSSL include dir: ${OPENSSL_INCLUDE_DIR}")
-         message(STATUS "OpenSSL libraries: ${OPENSSL_LIBRARIES}")
--        include_directories(${OPENSSL_INCLUDE_DIR})
--    endif ()
--
--    if (USE_TLS EQUAL 1)
-         add_valkey_server_compiler_options("-DUSE_OPENSSL=1")
-         add_valkey_server_compiler_options("-DBUILD_TLS_MODULE=0")
-     else ()
-@@ -230,7 +253,7 @@ if ("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "arm")
+@@ -230,7 +262,7 @@ if ("${CMAKE_SYSTEM_PROCESSOR}" STREQUAL "arm")
  endif ()
  
  message(STATUS "Building on ${CMAKE_HOST_SYSTEM_NAME}")
@@ -692,7 +681,7 @@ index 4efefefe6..cf2a45f1c 100644
      message(STATUS "Compiling valkey for ARM64")
      add_valkey_server_linker_option("-funwind-tables")
  endif ()
-@@ -245,17 +268,19 @@ elseif (UNIX)
+@@ -245,17 +277,19 @@ elseif (UNIX)
      add_valkey_server_linker_option("-lm")
  endif ()
  
@@ -718,7 +707,7 @@ index 4efefefe6..cf2a45f1c 100644
  endif ()
  
  # Sanitizer
-@@ -277,21 +302,12 @@ if (BUILD_SANITIZER)
+@@ -277,12 +311,6 @@ if (BUILD_SANITIZER)
      endif ()
  endif ()
  
@@ -727,14 +716,13 @@ index 4efefefe6..cf2a45f1c 100644
 -include_directories("${CMAKE_SOURCE_DIR}/deps/linenoise")
 -include_directories("${CMAKE_SOURCE_DIR}/deps/hdr_histogram")
 -include_directories("${CMAKE_SOURCE_DIR}/deps/fpconv")
--
- add_subdirectory("${CMAKE_SOURCE_DIR}/deps")
+-include_directories("${CMAKE_SOURCE_DIR}/deps/lz4")
  
--# Update linker flags for the allocator
--if (USE_JEMALLOC)
--    include_directories("${CMAKE_SOURCE_DIR}/deps/jemalloc/include")
--endif ()
--
+ string(TOLOWER "${BUILD_ZSTD}" BUILD_ZSTD_LOWER)
+ if (NOT "${BUILD_ZSTD_LOWER}" MATCHES "^(yes|no|on|off|1|0)$")
+@@ -326,7 +354,9 @@ if (USE_JEMALLOC)
+ endif ()
+ 
  # Common compiler flags
 -add_valkey_server_compiler_options("-pedantic")
 +if (NOT MSVC)
@@ -743,7 +731,7 @@ index 4efefefe6..cf2a45f1c 100644
  
  if (NOT BUILD_LUA)
      message(STATUS "Lua scripting engine is disabled")
-@@ -315,20 +331,30 @@ if (PYTHON_EXE)
+@@ -350,20 +380,30 @@ if (PYTHON_EXE)
          OUTPUT ${CMAKE_BINARY_DIR}/commands_def_generated
          DEPENDS ${COMMAND_FILES_JSON}
          COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-command-code.py
@@ -767,7 +755,7 @@ index 4efefefe6..cf2a45f1c 100644
 +            OUTPUT ${CMAKE_BINARY_DIR}/fmtargs_generated
 +            DEPENDS ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py
 +            COMMAND ${PYTHON_EXE} -c "import os; c=open('fmtargs.h', 'r', encoding='utf-8').read(); idx=c.find('Everything'); open('fmtargs.h', 'w', encoding='utf-8').write(c[:idx] if idx != -1 else c)"
-+            COMMAND ${PYTHON_EXE} -c "import os, subprocess, sys; out = open('fmtargs.h', 'a', encoding='utf-8', newline='\\n'); subprocess.run([sys.executable, '../utils/generate-fmtargs.py'], stdout=out)"
++            COMMAND ${PYTHON_EXE} -c "import os, subprocess, sys; out = open('fmtargs.h', 'a', encoding='utf-8', newline='\n'); subprocess.run([sys.executable, '../utils/generate-fmtargs.py'], stdout=out)"
 +            COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/fmtargs_generated
 +            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
 +    else ()
@@ -783,7 +771,7 @@ index 4efefefe6..cf2a45f1c 100644
      add_custom_target(generate_fmtargs_h DEPENDS ${CMAKE_BINARY_DIR}/fmtargs_generated)
  else ()
      # Fake targets
-@@ -336,11 +362,21 @@ else ()
+@@ -371,11 +411,21 @@ else ()
      add_custom_target(generate_fmtargs_h)
  endif ()
  
@@ -811,7 +799,7 @@ index 4efefefe6..cf2a45f1c 100644
  # -------------------------------------------------
  # Code Generation section - end
 diff --git a/deps/fpconv/CMakeLists.txt b/deps/fpconv/CMakeLists.txt
-index 532fe29b4..13e6fea49 100644
+index 532fe29..13e6fea 100644
 --- a/deps/fpconv/CMakeLists.txt
 +++ b/deps/fpconv/CMakeLists.txt
 @@ -1,6 +1,7 @@
@@ -825,7 +813,7 @@ index 532fe29b4..13e6fea49 100644
 +target_include_directories(fpconv PUBLIC "${CMAKE_CURRENT_LIST_DIR}")
  set_target_properties(fpconv PROPERTIES POSITION_INDEPENDENT_CODE ON)
 diff --git a/deps/hdr_histogram/CMakeLists.txt b/deps/hdr_histogram/CMakeLists.txt
-index 7b45bd76b..376a8eebd 100644
+index 7b45bd7..376a8ee 100644
 --- a/deps/hdr_histogram/CMakeLists.txt
 +++ b/deps/hdr_histogram/CMakeLists.txt
 @@ -1,7 +1,12 @@
@@ -843,7 +831,7 @@ index 7b45bd76b..376a8eebd 100644
 +    target_compile_definitions(hdr_histogram PRIVATE _CRT_SECURE_NO_WARNINGS)
 +endif()
 diff --git a/deps/libvalkey/CMakeLists.txt b/deps/libvalkey/CMakeLists.txt
-index c3632089b..54fd3b589 100644
+index 08c48d6..227b495 100644
 --- a/deps/libvalkey/CMakeLists.txt
 +++ b/deps/libvalkey/CMakeLists.txt
 @@ -1,4 +1,4 @@
@@ -852,184 +840,41 @@ index c3632089b..54fd3b589 100644
  
  macro(getDefinedVersion name)
    set(VERSION_REGEX "^#define LIBVALKEY_${name} (.+)$")
-@@ -25,17 +25,16 @@ option(ENABLE_IPV6_TESTS "Enable IPv6 tests requiring special prerequisites" OFF
- OPTION(ENABLE_RDMA "Build valkey_rdma for RDMA support" OFF)
- OPTION(ENABLE_DLOPEN_RDMA "Build valkey_rdma with dynamic loading" OFF)
- 
--# Libvalkey requires C99 (-std=c99)
--SET(CMAKE_C_STANDARD 99)
--set(CMAKE_C_EXTENSIONS OFF)
- SET(CMAKE_DEBUG_POSTFIX d)
- 
--# Set target-common flags
--if(NOT WIN32)
--  add_compile_options(-Werror -Wall -Wextra -pedantic)
--  add_compile_options(-Wstrict-prototypes -Wwrite-strings -Wno-missing-field-initializers)
-+if(MSVC)
-+    set(valkey_net_sources
-+        ${CMAKE_BINARY_DIR}/patched/deps/libvalkey/src/net.c
-+        ${CMAKE_BINARY_DIR}/patched/deps/libvalkey/src/sockcompat.c)
- else()
--  add_definitions(-D_CRT_SECURE_NO_WARNINGS -DWIN32_LEAN_AND_MEAN)
-+    set(valkey_net_sources
-+        src/net.c
-+        src/sockcompat.c)
- endif()
- 
- set(valkey_sources
-@@ -46,11 +45,10 @@ set(valkey_sources
-     src/command.c
+@@ -47,9 +47,9 @@ set(valkey_sources
      src/conn.c
      src/crc16.c
+     src/dict.c
 -    src/net.c
++    $<IF:$<BOOL:${MSVC}>,${CMAKE_BINARY_DIR}/patched/deps/libvalkey/src/net.c,src/net.c>
      src/read.c
 -    src/sockcompat.c
++    $<IF:$<BOOL:${MSVC}>,${CMAKE_BINARY_DIR}/patched/deps/libvalkey/src/sockcompat.c,src/sockcompat.c>
      src/valkey.c
--    src/vkutil.c)
-+    src/vkutil.c
-+    ${valkey_net_sources})
+     src/vkutil.c)
  
- # Allow the libvalkey provided sds and dict types to be replaced by
- # compatible implementations (like Valkey's).
-@@ -72,9 +70,19 @@ set_target_properties(valkey PROPERTIES
-   SOVERSION "${VERSION_MAJOR}"
-   VERSION "${VERSION}")
- 
--if(MSVC)
--  # Produce object files that contain debug info.
--  target_compile_options(valkey PRIVATE /Z7)
-+target_compile_features(valkey PRIVATE c_std_99)
-+set_target_properties(valkey PROPERTIES C_EXTENSIONS OFF)
-+
-+if(NOT WIN32)
-+    target_compile_options(valkey PRIVATE
-+        -Werror -Wall -Wextra -pedantic
-+        -Wstrict-prototypes -Wwrite-strings -Wno-missing-field-initializers)
-+elseif(MSVC)
-+    target_compile_options(valkey PRIVATE /Z7)
-+    target_include_directories(valkey BEFORE PRIVATE "${CMAKE_BINARY_DIR}/patched/deps/libvalkey/src")
-+    if(TARGET valkey_msvc_compat)
-+        target_link_libraries(valkey PRIVATE valkey_msvc_compat)
-+    endif()
+@@ -72,6 +72,12 @@ set_target_properties(valkey PROPERTIES
+ if(MSVC)
+   # Produce object files that contain debug info.
+   target_compile_options(valkey PRIVATE /Z7)
++  target_include_directories(valkey BEFORE PRIVATE "${CMAKE_BINARY_DIR}/patched/deps/libvalkey/src" "${CMAKE_CURRENT_SOURCE_DIR}/src")
++  if(TARGET valkey_msvc_compat)
++    target_include_directories(valkey PRIVATE $<TARGET_PROPERTY:valkey_msvc_compat,INTERFACE_INCLUDE_DIRECTORIES>)
++    target_compile_definitions(valkey PRIVATE $<TARGET_PROPERTY:valkey_msvc_compat,INTERFACE_COMPILE_DEFINITIONS>)
++    target_compile_options(valkey PRIVATE $<TARGET_PROPERTY:valkey_msvc_compat,INTERFACE_COMPILE_OPTIONS>)
++  endif()
  endif()
  
  set(valkey_link_libraries)
-@@ -82,6 +90,7 @@ set(valkey_compile_definitions)
- 
- IF(WIN32)
-     list(APPEND valkey_link_libraries ws2_32 crypt32)
-+    list(APPEND valkey_compile_definitions _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
- ELSEIF(CMAKE_SYSTEM_NAME MATCHES "FreeBSD")
-     list(APPEND valkey_link_libraries m)
- ELSEIF(CMAKE_SYSTEM_NAME MATCHES "SunOS")
-@@ -105,8 +114,10 @@ endif()
+@@ -102,6 +108,7 @@ endif()
  TARGET_INCLUDE_DIRECTORIES(valkey
      PUBLIC
          $<INSTALL_INTERFACE:include>
 +        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/valkey>
      PRIVATE
-+        ${CMAKE_CURRENT_SOURCE_DIR}/src
-         $<BUILD_INTERFACE:${DICT_INCLUDE_DIR}>
          $<BUILD_INTERFACE:${SDS_INCLUDE_DIR}>
- )
-@@ -143,7 +154,6 @@ set(CPACK_RPM_PACKAGE_LICENSE "BSD-3-Clause")
- include(CPack)
- 
- INSTALL(TARGETS valkey
--    EXPORT valkey-targets
-     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-@@ -169,10 +179,6 @@ endif()
- INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/valkey.pc
-     DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
- 
--export(EXPORT valkey-targets
--    FILE "${CMAKE_CURRENT_BINARY_DIR}/valkey-targets.cmake"
--    NAMESPACE valkey::)
--
- if(WIN32)
-     SET(CMAKE_CONF_INSTALL_DIR share/valkey)
- else()
-@@ -186,11 +192,6 @@ configure_package_config_file(valkey-config.cmake.in ${CMAKE_CURRENT_BINARY_DIR}
-                               INSTALL_DESTINATION ${CMAKE_CONF_INSTALL_DIR}
-                               PATH_VARS INCLUDE_INSTALL_DIR)
- 
--INSTALL(EXPORT valkey-targets
--        FILE valkey-targets.cmake
--        NAMESPACE valkey::
--        DESTINATION ${CMAKE_CONF_INSTALL_DIR})
--
- INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/valkey-config.cmake
-               ${CMAKE_CURRENT_BINARY_DIR}/valkey-config-version.cmake
-         DESTINATION ${CMAKE_CONF_INSTALL_DIR})
-@@ -229,8 +230,7 @@ IF(ENABLE_TLS)
-     CONFIGURE_FILE(valkey_tls.pc.in valkey_tls.pc @ONLY)
- 
-     INSTALL(TARGETS valkey_tls
--        EXPORT valkey_tls-targets
--        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
- 
-@@ -248,10 +248,6 @@ IF(ENABLE_TLS)
-     INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/valkey_tls.pc
-         DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
- 
--    export(EXPORT valkey_tls-targets
--           FILE "${CMAKE_CURRENT_BINARY_DIR}/valkey_tls-targets.cmake"
--           NAMESPACE valkey::)
--
-     if(WIN32)
-         SET(CMAKE_CONF_INSTALL_DIR share/valkey_tls)
-     else()
-@@ -261,11 +257,6 @@ IF(ENABLE_TLS)
-                                   INSTALL_DESTINATION ${CMAKE_CONF_INSTALL_DIR}
-                                   PATH_VARS INCLUDE_INSTALL_DIR)
- 
--    INSTALL(EXPORT valkey_tls-targets
--        FILE valkey_tls-targets.cmake
--        NAMESPACE valkey::
--        DESTINATION ${CMAKE_CONF_INSTALL_DIR})
--
-     INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/valkey_tls-config.cmake
-         DESTINATION ${CMAKE_CONF_INSTALL_DIR})
- ENDIF()
-@@ -301,8 +292,7 @@ if(ENABLE_RDMA)
-     configure_file(valkey_rdma.pc.in valkey_rdma.pc @ONLY)
- 
-     install(TARGETS valkey_rdma
--        EXPORT valkey_rdma-targets
--        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
- 
-@@ -313,20 +303,11 @@ if(ENABLE_RDMA)
-     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/valkey_rdma.pc
-         DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
- 
--    export(EXPORT valkey_rdma-targets
--           FILE "${CMAKE_CURRENT_BINARY_DIR}/valkey_rdma-targets.cmake"
--           NAMESPACE valkey::)
--
-     set(CMAKE_CONF_INSTALL_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/valkey_rdma)
-     configure_package_config_file(valkey_rdma-config.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/valkey_rdma-config.cmake
-                                   INSTALL_DESTINATION ${CMAKE_CONF_INSTALL_DIR}
-                                   PATH_VARS INCLUDE_INSTALL_DIR)
- 
--    install(EXPORT valkey_rdma-targets
--        FILE valkey_rdma-targets.cmake
--        NAMESPACE valkey::
--        DESTINATION ${CMAKE_CONF_INSTALL_DIR})
--
-     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/valkey_rdma-config.cmake
-         DESTINATION ${CMAKE_CONF_INSTALL_DIR})
- endif()
 diff --git a/deps/linenoise/CMakeLists.txt b/deps/linenoise/CMakeLists.txt
-index f801e4abf..5b911cb24 100644
+index f801e4a..5b911cb 100644
 --- a/deps/linenoise/CMakeLists.txt
 +++ b/deps/linenoise/CMakeLists.txt
 @@ -1,4 +1,13 @@
@@ -1049,7 +894,7 @@ index f801e4abf..5b911cb24 100644
 +    target_link_libraries(linenoise PRIVATE valkey_msvc_compat)
 +endif()
 diff --git a/deps/lua/CMakeLists.txt b/deps/lua/CMakeLists.txt
-index 6a1396d66..9e2189e65 100644
+index 6a1396d..9e2189e 100644
 --- a/deps/lua/CMakeLists.txt
 +++ b/deps/lua/CMakeLists.txt
 @@ -1,4 +1,4 @@
@@ -1073,11 +918,29 @@ index 6a1396d66..9e2189e65 100644
  
  # Use mkstemp if available
  check_function_exists(mkstemp HAVE_MKSTEMP)
+diff --git a/deps/lz4/CMakeLists.txt b/deps/lz4/CMakeLists.txt
+index c80300d..5b3e644 100644
+--- a/deps/lz4/CMakeLists.txt
++++ b/deps/lz4/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-project(lz4)
++project(lz4 LANGUAGES C)
+ 
+ set(SRCS
+     "${CMAKE_CURRENT_LIST_DIR}/lz4.c"
+@@ -11,5 +11,7 @@ set(SRCS
+     "${CMAKE_CURRENT_LIST_DIR}/xxhash.h")
+ 
+ add_library(lz4 STATIC ${SRCS})
++target_compile_features(lz4 PRIVATE c_std_11)
++target_include_directories(lz4 PUBLIC "${CMAKE_CURRENT_LIST_DIR}")
+ target_compile_definitions(lz4 PRIVATE XXH_NAMESPACE=VALKEY_LZ4_)
+ set_target_properties(lz4 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 6ef9d816f..00becf7a0 100644
+index 54824e2..074fb6f 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -1,35 +1,32 @@
+@@ -1,39 +1,35 @@
 -project(valkey-server)
 +project(valkey-server LANGUAGES C)
  
@@ -1092,7 +955,11 @@ index 6ef9d816f..00becf7a0 100644
 -list(APPEND SERVER_LIBS "fpconv")
 -list(APPEND SERVER_LIBS "hdr_histogram")
 -list(APPEND SERVER_LIBS "ffc")
-+list(APPEND SERVER_LIBS "fpconv" "hdr_histogram" "ffc")
+-list(APPEND SERVER_LIBS "lz4")
++list(APPEND SERVER_LIBS "fpconv" "hdr_histogram" "ffc" "lz4")
+ if (USE_ZSTD)
+     list(APPEND SERVER_LIBS "valkey_zstd")
+ endif ()
  valkey_build_and_install_bin(valkey-server "${VALKEY_SERVER_SRCS}" "${VALKEY_SERVER_LDFLAGS}" "${SERVER_LIBS}"
                               "redis-server")
 +if(MSVC)
@@ -1108,24 +975,24 @@ index 6ef9d816f..00becf7a0 100644
  
  if (NOT BUILD_LUA STREQUAL "no")
      message(STATUS "Build Lua scripting engine module")
-+    add_subdirectory(modules/lua)
-     if (BUILD_LUA STREQUAL "static")
--        add_compile_definitions(STATIC_LUA=1)
-         message(STATUS "Building LUA as a STATIC module")
-+        target_link_libraries(valkey-server PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,valkeylua>)
-     else ()
--        add_compile_definitions(STATIC_LUA=0)
-         message(STATUS "Building LUA as a DYNAMIC module")
--    endif ()
--    add_subdirectory(modules/lua)
 -    if (BUILD_LUA STREQUAL "static")
--        target_link_libraries(valkey-server $<LINK_LIBRARY:WHOLE_ARCHIVE,valkeylua>)
+-        add_compile_definitions(STATIC_LUA=1)
+-        message(STATUS "Building LUA as a STATIC module")
 -    else ()
+-        add_compile_definitions(STATIC_LUA=0)
+-        message(STATUS "Building LUA as a DYNAMIC module")
+-    endif ()
+     add_subdirectory(modules/lua)
+     if (BUILD_LUA STREQUAL "static")
++        message(STATUS "Building LUA as a STATIC module")
+         target_link_libraries(valkey-server PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,valkeylua>)
+     else ()
++        message(STATUS "Building LUA as a DYNAMIC module")
 +        target_compile_definitions(valkey-server PRIVATE STATIC_LUA=0)
          add_dependencies(valkey-server valkeylua)
      endif ()
      target_compile_definitions(valkey-server PRIVATE LUA_ENABLED)
-@@ -38,7 +35,6 @@ if (NOT BUILD_LUA STREQUAL "no")
+@@ -42,7 +38,6 @@ if (NOT BUILD_LUA STREQUAL "no")
      else ()
          target_compile_definitions(valkey-server PRIVATE LUA_LIB=libvalkeylua.dylib)
      endif ()
@@ -1133,7 +1000,7 @@ index 6ef9d816f..00becf7a0 100644
      set_target_properties(
          valkey-server
          PROPERTIES INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR};${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
-@@ -54,13 +50,10 @@ endif ()
+@@ -58,13 +53,10 @@ endif ()
  
  if (DEBUG_FORCE_DEFRAG)
      message(STATUS "Forcing Active Defrag run on valkey-server")
@@ -1144,11 +1011,11 @@ index 6ef9d816f..00becf7a0 100644
  
  if (BUILD_SANITIZER)
 -    # 'BUILD_SANITIZER' is defined in ValkeySetup module (based on user input) If defined, the variables
--    # 'VALKEY_SANITAIZER_CFLAGS' and 'VALKEY_SANITAIZER_LDFLAGS' are set with the link & compile flags required
+-    # 'VALKEY_SANITIZER_CFLAGS' and 'VALKEY_SANITIZER_LDFLAGS' are set with the link & compile flags required
      message(STATUS "Adding sanitizer flags for target valkey-server")
-     target_compile_options(valkey-server PRIVATE ${VALKEY_SANITAIZER_CFLAGS})
-     target_link_options(valkey-server PRIVATE ${VALKEY_SANITAIZER_LDFLAGS})
-@@ -68,21 +61,21 @@ endif ()
+     target_compile_options(valkey-server PRIVATE ${VALKEY_SANITIZER_CFLAGS})
+     target_link_options(valkey-server PRIVATE ${VALKEY_SANITIZER_LDFLAGS})
+@@ -72,23 +64,21 @@ endif ()
  unset(BUILD_SANITIZER CACHE)
  
  # Target: valkey-cli
@@ -1159,6 +1026,7 @@ index 6ef9d816f..00becf7a0 100644
  valkey_build_and_install_bin(valkey-cli "${VALKEY_CLI_SRCS}" "${VALKEY_SERVER_LDFLAGS}" "${CLI_LIBS}" "redis-cli")
  add_dependencies(valkey-cli generate_commands_def)
  add_dependencies(valkey-cli generate_fmtargs_h)
+-add_dependencies(valkey-cli release_header)
  
 -# Target: valkey-benchmark
 -list(APPEND BENCH_LIBS "fpconv")
@@ -1168,6 +1036,7 @@ index 6ef9d816f..00becf7a0 100644
 -                             "redis-benchmark")
 -add_dependencies(valkey-benchmark generate_commands_def)
 -add_dependencies(valkey-benchmark generate_fmtargs_h)
+-add_dependencies(valkey-benchmark release_header)
 +set(HINT_DEPS valkey-server valkey-cli)
 +if(NOT MSVC)
 +    # Target: valkey-benchmark
@@ -1181,19 +1050,18 @@ index 6ef9d816f..00becf7a0 100644
  
  # Targets: valkey-sentinel, valkey-check-aof and valkey-check-rdb are just symbolic links
  valkey_create_symlink("valkey-server" "valkey-sentinel")
-@@ -94,9 +87,8 @@ if (BUILD_RDMA_MODULE)
+@@ -100,9 +90,8 @@ if (BUILD_RDMA_MODULE)
      set(MODULE_NAME "valkey-rdma")
      message(STATUS "Building RDMA module")
      add_library(${MODULE_NAME} SHARED "${VALKEY_RDMA_MODULE_SRCS}")
 -    target_compile_options(${MODULE_NAME} PRIVATE -DBUILD_RDMA_MODULE=2 -DUSE_RDMA=1)
--    target_link_libraries(${MODULE_NAME} "${RDMA_LIBS}")
--    # remove the "lib" prefix from the module
 +    target_compile_definitions(${MODULE_NAME} PRIVATE BUILD_RDMA_MODULE=2 USE_RDMA=1)
-+    target_link_libraries(${MODULE_NAME} PRIVATE "${RDMA_LIBS}")
+     target_link_libraries(${MODULE_NAME} PRIVATE "${RDMA_LIBS}")
+-    # remove the "lib" prefix from the module
      set_target_properties(${MODULE_NAME} PROPERTIES PREFIX "")
      valkey_install_bin(${MODULE_NAME})
  endif ()
-@@ -106,31 +98,31 @@ if (BUILD_TLS_MODULE)
+@@ -112,31 +101,31 @@ if (BUILD_TLS_MODULE)
      message(STATUS "Building TLS as a module")
      set(MODULE_NAME "valkey-tls")
      add_library(${MODULE_NAME} SHARED ${VALKEY_TLS_MODULE_SRCS})
@@ -1240,7 +1108,7 @@ index 6ef9d816f..00becf7a0 100644
 +        COMMAND ${CMAKE_COMMAND} -E echo "")
 +endif()
 diff --git a/src/modules/lua/CMakeLists.txt b/src/modules/lua/CMakeLists.txt
-index 6b8d40a39..cd19dae17 100644
+index 6b8d40a..cd19dae 100644
 --- a/src/modules/lua/CMakeLists.txt
 +++ b/src/modules/lua/CMakeLists.txt
 @@ -1,33 +1,57 @@
