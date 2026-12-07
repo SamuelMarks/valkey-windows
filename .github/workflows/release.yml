@@ -19,12 +19,13 @@ on:
       - '9.*'
       - '8.*'
       - '7.*'
+      - '[0-9]*.*'
       - '[0-9]+.*'
       - '*unstable*'
   pull_request:
     branches:
       - master
-  schedule:
+#  schedule:
 #    - cron: '0 0 * * 0' # Weekly check for new releases
   workflow_dispatch:
     inputs:
@@ -57,10 +58,11 @@ jobs:
       - name: Install QA Dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest pytest-cov mypy ruff interrogate pre-commit
+          python -m pip install pytest pytest-cov mypy ruff interrogate pre-commit pyyaml types-PyYAML
 
       - name: Run Linting, Formatting, Doc Coverage, Strict Typing, Unit Tests & Pre-Commit
         run: |
+          python scripts/validate_workflows.py
           ruff check scripts tests
           ruff format --check scripts tests
           interrogate --fail-under=100 -vv scripts tests
@@ -71,6 +73,8 @@ jobs:
   check-upstream:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
       version: ${{ steps.check.outputs.version }}
@@ -78,25 +82,26 @@ jobs:
       - name: Check latest upstream release
         id: check
         run: |
-          LATEST_UPSTREAM=$(curl -s https://api.github.com/repos/valkey-io/valkey/releases/latest | jq -r .tag_name)
+          LATEST_UPSTREAM=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/valkey-io/valkey/releases/latest | jq -r .tag_name)
           if [ "$LATEST_UPSTREAM" == "null" ] || [ -z "$LATEST_UPSTREAM" ]; then
-            echo "should_build=false" >> $GITHUB_OUTPUT
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          LATEST_LOCAL=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/${{ github.repository }}/releases/tags/$LATEST_UPSTREAM | jq -r .tag_name)
+          LATEST_LOCAL=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" "https://api.github.com/repos/${{ github.repository }}/releases/tags/$LATEST_UPSTREAM" | jq -r .tag_name)
 
           if [ "$LATEST_LOCAL" == "$LATEST_UPSTREAM" ]; then
-            echo "should_build=false" >> $GITHUB_OUTPUT
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "should_build=true" >> $GITHUB_OUTPUT
-            echo "version=$LATEST_UPSTREAM" >> $GITHUB_OUTPUT
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "version=$LATEST_UPSTREAM" >> "$GITHUB_OUTPUT"
           fi
 
   build:
     needs: [qa, check-upstream]
     if: >-
       always() &&
+      !cancelled() &&
       needs.qa.result == 'success' &&
       (
         github.event_name == 'workflow_dispatch' ||
@@ -167,19 +172,36 @@ jobs:
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
               choco install nsis -y --no-progress
           }
-          $nsisDir = "${env:ProgramFiles(x86)}\NSIS"
-          if (Test-Path $nsisDir) {
-              echo "$nsisDir" >> $env:GITHUB_PATH
+          $nsisBin = $null
+          $makensisCmd = Get-Command makensis -ErrorAction SilentlyContinue
+          if ($makensisCmd) {
+              $nsisBin = Split-Path -Parent $makensisCmd.Source
+          } else {
+              foreach ($candidate in @("${env:ProgramFiles(x86)}\NSIS", "${env:ProgramFiles}\NSIS")) {
+                  if ($candidate -and (Test-Path (Join-Path $candidate "makensis.exe"))) {
+                      $nsisBin = $candidate
+                      break
+                  }
+              }
+          }
+          if ($nsisBin) {
+              echo "$nsisBin" >> $env:GITHUB_PATH
+          } else {
+              Write-Error "NSIS (makensis.exe) not found after installation."
+              exit 1
           }
 
           if (-not (Get-Command candle -ErrorAction SilentlyContinue)) {
               choco install wixtoolset -y --no-progress
           }
           $wixBin = $null
-          if ($env:WIX -and (Test-Path (Join-Path $env:WIX "bin\candle.exe"))) {
+          $candleCmd = Get-Command candle -ErrorAction SilentlyContinue
+          if ($candleCmd) {
+              $wixBin = Split-Path -Parent $candleCmd.Source
+          } elseif ($env:WIX -and (Test-Path (Join-Path $env:WIX "bin\candle.exe"))) {
               $wixBin = Join-Path $env:WIX "bin"
           } else {
-              $found = Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset*\bin\candle.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+              $found = Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset*\bin\candle.exe", "${env:ProgramFiles}\WiX Toolset*\bin\candle.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
               if ($found) {
                   $wixBin = $found.DirectoryName
               }
@@ -210,7 +232,7 @@ jobs:
         shell: pwsh
         run: |
           $configured = $false
-          foreach ($gen in @("Visual Studio 18 2026", "Visual Studio 17 2022")) {
+          foreach ($gen in @("Visual Studio 18 2026", "Visual Studio 19 2027", "Visual Studio 17 2022")) {
               if (Test-Path build_msvc2026) {
                   Remove-Item -Recurse -Force build_msvc2026
               }
@@ -225,10 +247,14 @@ jobs:
               if (Test-Path build_msvc2026) {
                   Remove-Item -Recurse -Force build_msvc2026
               }
-              cmake -B build_msvc2026 -S .
+              cmake -A x64 -B build_msvc2026 -S .
               if ($LASTEXITCODE -ne 0) {
-                  Write-Error "CMake configuration failed."
-                  exit 1
+                  Remove-Item -Recurse -Force build_msvc2026 -ErrorAction SilentlyContinue
+                  cmake -B build_msvc2026 -S .
+                  if ($LASTEXITCODE -ne 0) {
+                      Write-Error "CMake configuration failed."
+                      exit 1
+                  }
               }
           }
 

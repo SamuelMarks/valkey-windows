@@ -31,6 +31,12 @@ repos:
         language: system
         pass_filenames: true
 
+      - id: validate-workflows
+        name: Validate GitHub Actions Workflow Schemas
+        entry: python3 scripts/validate_workflows.py
+        language: system
+        files: '^\.github/workflows/.*\.(yml|yaml)$'
+
       - id: ruff-check
         name: Ruff Linter (D, DOC, ANN, B, E, F, I, UP, W)
         entry: ruff check scripts tests

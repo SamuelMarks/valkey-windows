@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from scripts import build as build_script
-from scripts import enforce_gitattributes, precommit_matrix
+from scripts import enforce_gitattributes, precommit_matrix, validate_workflows
 from scripts import test as test_script
 
 CRLF = bytes([13, 10])
@@ -693,9 +693,11 @@ class TestPackagingAndArchitecture(unittest.TestCase):
             self.assertRegex(match.group(2), r"\b(?:PRIVATE|PUBLIC|INTERFACE)\b")
 
     def test_ci_workflow_invariants(self) -> None:
-        """Verify CI workflow installs WiX/NSIS, uses unpinned master, and runs QA + CTest."""
+        """Verify CI workflow schema, WiX/NSIS setup, unpinned master, and QA + CTest gates."""
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         wf_path = os.path.join(repo_root, ".github", "workflows", "release.yml")
+        self.assertEqual(validate_workflows.validate_workflow_file(wf_path), [])
+
         with open(wf_path, encoding="utf-8") as handle:
             wf = handle.read()
 
@@ -706,6 +708,183 @@ class TestPackagingAndArchitecture(unittest.TestCase):
         self.assertIn("ctest --test-dir build_tests", wf)
         self.assertIn("mypy --strict scripts tests", wf)
         self.assertIn("interrogate --fail-under=100", wf)
+
+
+class TestValidateWorkflows(unittest.TestCase):
+    """Test suite for ``scripts/validate_workflows.py``."""
+
+    def test_cron_and_schedule_validation(self) -> None:
+        """Verify 5-field cron validation and rejection of null/empty ``on.schedule``."""
+        self.assertTrue(validate_workflows.is_valid_cron_expression("0 0 * * 0"))
+        self.assertFalse(validate_workflows.is_valid_cron_expression("0 0 * *"))
+        self.assertFalse(validate_workflows.is_valid_cron_expression(""))
+
+        base_jobs = {"qa": {"runs-on": "ubuntu-latest", "steps": [{"run": "echo ok"}]}}
+        # Exact regression from commit 236c6be: commented-out cron leaving `schedule: None`
+        null_schedule_doc = {"on": {"schedule": None}, "jobs": base_jobs}
+        errors = validate_workflows.validate_workflow_data(null_schedule_doc)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("on.schedule", errors[0])
+
+        bad_items_doc = {
+            "on": {"schedule": ["0 0 * * 0", {"cron": "bad"}, {"cron": 123}]},
+            "jobs": base_jobs,
+        }
+        item_errors = validate_workflows.validate_workflow_data(bad_items_doc)
+        self.assertEqual(len(item_errors), 3)
+
+        valid_schedule_doc = {
+            "on": {"schedule": [{"cron": "0 0 * * 0"}]},
+            "jobs": base_jobs,
+        }
+        self.assertEqual(validate_workflows.validate_workflow_data(valid_schedule_doc), [])
+
+    def test_trigger_forms_and_filters(self) -> None:
+        """Verify string, list, mapping, and invalid ``on`` trigger configurations."""
+        jobs = {
+            "qa": {"runs-on": ["self-hosted", "linux"], "steps": [{"uses": "actions/checkout@v7"}]}
+        }
+
+        self.assertEqual(
+            validate_workflows.validate_workflow_data({"on": "push", "jobs": jobs}), []
+        )
+        self.assertEqual(
+            len(validate_workflows.validate_workflow_data({"on": "schedule", "jobs": jobs})), 1
+        )
+        self.assertEqual(
+            len(validate_workflows.validate_workflow_data({"on": "bogus", "jobs": jobs})), 1
+        )
+
+        self.assertEqual(
+            validate_workflows.validate_workflow_data({"on": ["push"], "jobs": jobs}), []
+        )
+        self.assertEqual(
+            len(validate_workflows.validate_workflow_data({"on": [], "jobs": jobs})), 1
+        )
+        list_errs = validate_workflows.validate_workflow_data(
+            {"on": ["push", "schedule", "bogus"], "jobs": jobs}
+        )
+        self.assertEqual(len(list_errs), 2)
+
+        self.assertEqual(
+            len(validate_workflows.validate_workflow_data({"on": 42, "jobs": jobs})), 1
+        )
+        self.assertEqual(
+            len(validate_workflows.validate_workflow_data({"on": {}, "jobs": jobs})), 1
+        )
+
+        mapping_valid = {
+            True: {
+                "push": None,
+                "pull_request": {"branches": ["master"]},
+                "workflow_dispatch": None,
+                "release": {"types": ["published"]},
+            },
+            "jobs": jobs,
+        }
+        self.assertEqual(validate_workflows.validate_workflow_data(mapping_valid), [])
+
+        dispatch_variants = {
+            "on": {
+                "workflow_dispatch": {"inputs": None},
+                "pull_request_target": {},
+            },
+            "jobs": jobs,
+        }
+        self.assertEqual(validate_workflows.validate_workflow_data(dispatch_variants), [])
+
+        dispatch_empty = {"on": {"workflow_dispatch": {}}, "jobs": jobs}
+        self.assertEqual(validate_workflows.validate_workflow_data(dispatch_empty), [])
+
+        mapping_invalid = {
+            "on": {
+                "unknown_event": None,
+                "push": "invalid",
+                "pull_request": {"branches": [], "tags": ["   "]},
+                "workflow_dispatch": "invalid",
+            },
+            "jobs": jobs,
+        }
+        self.assertEqual(len(validate_workflows.validate_workflow_data(mapping_invalid)), 5)
+
+        bad_inputs = {
+            "on": {"workflow_dispatch": {"inputs": {"version": "not-a-dict"}}},
+            "jobs": jobs,
+        }
+        self.assertEqual(len(validate_workflows.validate_workflow_data(bad_inputs)), 1)
+
+    def test_document_and_jobs_validation(self) -> None:
+        """Verify root document, ``jobs``, ``needs``, reusable workflows, and ``steps`` checks."""
+        self.assertEqual(len(validate_workflows.validate_workflow_data("not-a-mapping")), 1)
+        self.assertEqual(len(validate_workflows.validate_workflow_data({})), 2)
+        self.assertEqual(
+            len(validate_workflows.validate_workflow_data({"on": "push", "jobs": {}})), 1
+        )
+
+        reusable_and_needs = {
+            "on": "push",
+            "jobs": {
+                "lint": {"uses": "org/repo/.github/workflows/lint.yml@main"},
+                "deploy": {
+                    "needs": "lint",
+                    "runs-on": "ubuntu-latest",
+                    "steps": [{"run": "echo deploy"}],
+                },
+            },
+        }
+        self.assertEqual(validate_workflows.validate_workflow_data(reusable_and_needs), [])
+
+        invalid_jobs_doc = {
+            "on": "push",
+            "jobs": {
+                "": {"runs-on": "ubuntu-latest", "steps": [{"run": "echo"}]},
+                "not_dict": "bad",
+                "bad_reusable": {"uses": "   "},
+                "self_need": {
+                    "needs": ["self_need", "missing_job"],
+                    "runs-on": "",
+                    "steps": [],
+                },
+                "bad_need_type": {
+                    "needs": 123,
+                    "runs-on": "ubuntu-latest",
+                    "steps": ["not-a-dict", {"name": "empty-step"}],
+                },
+                "bad_need_item": {
+                    "needs": [123],
+                    "runs-on": "ubuntu-latest",
+                    "steps": [{"run": "echo ok"}],
+                },
+                99: {"runs-on": "ubuntu-latest", "steps": [{"run": "echo"}]},
+            },
+        }
+        errs = validate_workflows.validate_workflow_data(invalid_jobs_doc)
+        self.assertEqual(len(errs), 12)
+
+    def test_file_discovery_and_cli_main(self) -> None:
+        """Verify workflow file loading, directory discovery, and ``main()`` exit codes."""
+        self.assertEqual(validate_workflows.main([]), 0)
+        self.assertEqual(len(validate_workflows.validate_workflow_file("missing_wf.yml")), 1)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.assertEqual(
+                validate_workflows.discover_workflow_files(os.path.join(tmpdir, "nonexistent")),
+                [],
+            )
+            os.makedirs(os.path.join(tmpdir, "dir.yml"))
+            bad_yaml = os.path.join(tmpdir, "broken.yaml")
+            with open(bad_yaml, "w", encoding="utf-8") as handle:
+                handle.write("on: [\n")
+            ignored_txt = os.path.join(tmpdir, "notes.txt")
+            with open(ignored_txt, "w", encoding="utf-8") as handle:
+                handle.write("ignore")
+
+            discovered = validate_workflows.discover_workflow_files(tmpdir)
+            self.assertEqual(discovered, [bad_yaml])
+            self.assertEqual(validate_workflows.main([bad_yaml]), 1)
+
+        with patch("scripts.validate_workflows.discover_workflow_files", return_value=[]):
+            self.assertEqual(validate_workflows.main([]), 1)
 
 
 if __name__ == "__main__":
