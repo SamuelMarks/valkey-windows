@@ -692,6 +692,125 @@ class TestPackagingAndArchitecture(unittest.TestCase):
         for match in self.TARGET_CMD_PATTERN.finditer(added_cmake):
             self.assertRegex(match.group(2), r"\b(?:PRIVATE|PUBLIC|INTERFACE)\b")
 
+    def test_patch_fmtargs_command_and_lua_headers(self) -> None:
+        """Verify ``generate_fmtargs_h`` CMake escaping/execution and Lua 64-bit header patching."""
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        patch_path = os.path.join(repo_root, "patches", "0001-Windows-native-builds.patch")
+        with open(patch_path, encoding="utf-8") as handle:
+            added_lines = [
+                line[1:] for line in handle if line.startswith("+") and not line.startswith("+++")
+            ]
+        added_cmake = "".join(added_lines)
+
+        self.assertNotIn("CMAKE_HOST_WIN32", added_cmake)
+        self.assertIn("LUA_ENGINE_HDRS", added_cmake)
+        self.assertIn(
+            '"${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"',
+            added_cmake,
+        )
+
+        command_lines = [line for line in added_lines if line.lstrip().startswith("COMMAND ")]
+        self.assertGreater(len(command_lines), 0)
+        unescaped_ctrl = re.compile(r"(?<!\\)\\[nrt]")
+        for cmd_line in command_lines:
+            self.assertIsNone(
+                unescaped_ctrl.search(cmd_line),
+                f"CMake COMMAND contains literal newline/tab escape hazard: {cmd_line!r}",
+            )
+
+        py_wrappers = re.findall(
+            r'file\(WRITE "\$\{CMAKE_BINARY_DIR\}/generate_fmtargs_wrapper\.py" '
+            r"\[\[\n(.*?)\n\]\]\)",
+            added_cmake,
+            flags=re.DOTALL,
+        )
+        self.assertEqual(len(py_wrappers), 1)
+        wrapper_code = py_wrappers[0]
+        self.assertIn(
+            'COMMAND "${PYTHON_EXE}" "${CMAKE_BINARY_DIR}/generate_fmtargs_wrapper.py"',
+            added_cmake,
+        )
+        self.assertIn("VERBATIM)", added_cmake)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = os.path.join(tmpdir, "src")
+            utils_dir = os.path.join(tmpdir, "utils")
+            os.makedirs(src_dir)
+            os.makedirs(utils_dir)
+            wrapper_path = os.path.join(tmpdir, "generate_fmtargs_wrapper.py")
+            fmtargs_path = os.path.join(src_dir, "fmtargs.h")
+            gen_script = os.path.join(utils_dir, "generate-fmtargs.py")
+
+            with open(wrapper_path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(wrapper_code + "\n")
+
+            with open(gen_script, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(
+                    "print('/* Everything below this line is automatically generated */')\n"
+                    "print('#define GENERATED_OK 1')\n"
+                    "print('#endif')\n"
+                )
+
+            initial_crlf = (
+                b"#ifndef FMTARGS_H"
+                + CRLF
+                + b"#define FMTARGS_H"
+                + CRLF
+                + b"/* Everything below this line is stale */"
+                + CRLF
+                + b"#define STALE_MACRO 1"
+                + CRLF
+                + b"#endif"
+                + CRLF
+            )
+            with open(fmtargs_path, "wb") as handle:
+                handle.write(initial_crlf)
+
+            res_ok = subprocess.run(
+                [sys.executable, wrapper_path],
+                cwd=src_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            with open(fmtargs_path, "rb") as handle:
+                regenerated = handle.read()
+            self.assertNotIn(CRLF, regenerated)
+            self.assertNotIn(b"/* /*", regenerated)
+            self.assertNotIn(b"STALE_MACRO", regenerated)
+            self.assertIn(b"#define GENERATED_OK 1\n#endif\n", regenerated)
+
+            no_marker = b"#ifndef FMTARGS_H\n#define FMTARGS_H\n"
+            with open(fmtargs_path, "wb") as handle:
+                handle.write(no_marker)
+            res_nomarker = subprocess.run(
+                [sys.executable, wrapper_path],
+                cwd=src_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_nomarker.returncode, 0, res_nomarker.stderr)
+            with open(fmtargs_path, "rb") as handle:
+                appended = handle.read()
+            self.assertTrue(appended.startswith(no_marker))
+            self.assertIn(b"#define GENERATED_OK 1\n#endif\n", appended)
+
+            with open(gen_script, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("import sys\nsys.exit(2)\n")
+            res_fail = subprocess.run(
+                [sys.executable, wrapper_path],
+                cwd=src_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+            with open(fmtargs_path, "rb") as handle:
+                after_fail = handle.read()
+            self.assertEqual(after_fail, appended)
+
     def test_ci_workflow_invariants(self) -> None:
         """Verify CI workflow schema, WiX/NSIS setup, unpinned master, and QA + CTest gates."""
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

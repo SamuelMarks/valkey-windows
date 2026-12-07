@@ -509,10 +509,10 @@ index a39fec6..dc23112 100644
 +    copy_runtest_script("runtest-sentinel")
 +endif()
 diff --git a/cmake/Modules/Packaging.cmake b/cmake/Modules/Packaging.cmake
-index c7ed5c4..9f365a0 100644
+index c7ed5c4..d52a956 100644
 --- a/cmake/Modules/Packaging.cmake
 +++ b/cmake/Modules/Packaging.cmake
-@@ -23,22 +23,43 @@ if (DISTRO_NAME MATCHES ubuntu
+@@ -23,22 +23,47 @@ if (DISTRO_NAME MATCHES ubuntu
      set(CPACK_GENERATOR "DEB")
  endif ()
  
@@ -526,7 +526,11 @@ index c7ed5c4..9f365a0 100644
 +    set(CPACK_GENERATOR "WIX;ZIP;NSIS")
 +    set(CPACK_PACKAGE_NAME "Valkey")
 +    set(CPACK_PACKAGE_VENDOR "Valkey")
-+    set(CPACK_WIX_PATCH_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../packaging/wix_patch.xml")
++    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../packaging/wix_patch.xml")
++        set(CPACK_WIX_PATCH_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../packaging/wix_patch.xml")
++    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../build-repo/packaging/wix_patch.xml")
++        set(CPACK_WIX_PATCH_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../build-repo/packaging/wix_patch.xml")
++    endif()
 +    set(CPACK_WIX_UPGRADE_GUID "68097E99-AC62-42B7-B0E3-02FE50FBB6CB")
 +    set(CPACK_NSIS_EXTRA_INSTALL_COMMANDS "ExecWait '\\\"$INSTDIR\\\\bin\\\\valkey-service.exe\\\" install'\nExecWait '\\\"$INSTDIR\\\\bin\\\\valkey-service.exe\\\" start'")
 +    set(CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS "ExecWait '\\\"$INSTDIR\\\\bin\\\\valkey-service.exe\\\" stop'\nExecWait '\\\"$INSTDIR\\\\bin\\\\valkey-service.exe\\\" uninstall'")
@@ -573,7 +577,7 @@ index c7ed5c4..9f365a0 100644
 +    ln -sf \$1 \$2")
 +endif()
 diff --git a/cmake/Modules/ValkeySetup.cmake b/cmake/Modules/ValkeySetup.cmake
-index 236799d..ec98732 100644
+index 236799d..5e80018 100644
 --- a/cmake/Modules/ValkeySetup.cmake
 +++ b/cmake/Modules/ValkeySetup.cmake
 @@ -29,7 +29,7 @@ set(VALKEY_SERVER_LDFLAGS "")
@@ -731,7 +735,16 @@ index 236799d..ec98732 100644
  
  if (NOT BUILD_LUA)
      message(STATUS "Lua scripting engine is disabled")
-@@ -350,20 +380,30 @@ if (PYTHON_EXE)
+@@ -339,7 +369,7 @@ endif()
+ # -------------------------------------------------
+ # Code Generation section
+ # -------------------------------------------------
+-find_program(PYTHON_EXE python3)
++find_program(PYTHON_EXE NAMES python3 python)
+ if (PYTHON_EXE)
+     # Python based code generation
+     message(STATUS "Found python3: ${PYTHON_EXE}")
+@@ -350,20 +380,35 @@ if (PYTHON_EXE)
          OUTPUT ${CMAKE_BINARY_DIR}/commands_def_generated
          DEPENDS ${COMMAND_FILES_JSON}
          COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-command-code.py
@@ -742,7 +755,23 @@ index 236799d..ec98732 100644
  
      # Rule for generating fmtargs.h
      message(STATUS "Adding target generate_fmtargs_h")
--    add_custom_command(
++    file(WRITE "${CMAKE_BINARY_DIR}/generate_fmtargs_wrapper.py" [[
++import os
++import subprocess
++import sys
++
++with open("fmtargs.h", "r", encoding="utf-8") as src_file:
++    lines = src_file.read().splitlines()
++cut = next((i for i, line in enumerate(lines) if "Everything" in line), len(lines))
++gen = subprocess.check_output(
++    [sys.executable, "../utils/generate-fmtargs.py"],
++    text=True,
++).splitlines()
++with open("fmtargs.h.tmp", "w", encoding="utf-8", newline="\n") as out_file:
++    out_file.write("\n".join(lines[:cut] + gen) + "\n")
++os.replace("fmtargs.h.tmp", "fmtargs.h")
++]])
+     add_custom_command(
 -        OUTPUT ${CMAKE_BINARY_DIR}/fmtargs_generated
 -        DEPENDS ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py
 -        COMMAND sed '/Everything/,$$d' fmtargs.h > fmtargs.h.tmp
@@ -750,28 +779,16 @@ index 236799d..ec98732 100644
 -        COMMAND mv fmtargs.h.tmp fmtargs.h
 -        COMMAND touch ${CMAKE_BINARY_DIR}/fmtargs_generated
 -        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
-+    if (CMAKE_HOST_WIN32)
-+        add_custom_command(
-+            OUTPUT ${CMAKE_BINARY_DIR}/fmtargs_generated
-+            DEPENDS ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py
-+            COMMAND ${PYTHON_EXE} -c "import os; c=open('fmtargs.h', 'r', encoding='utf-8').read(); idx=c.find('Everything'); open('fmtargs.h', 'w', encoding='utf-8').write(c[:idx] if idx != -1 else c)"
-+            COMMAND ${PYTHON_EXE} -c "import os, subprocess, sys; out = open('fmtargs.h', 'a', encoding='utf-8', newline='\n'); subprocess.run([sys.executable, '../utils/generate-fmtargs.py'], stdout=out)"
-+            COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/fmtargs_generated
-+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
-+    else ()
-+        add_custom_command(
-+            OUTPUT ${CMAKE_BINARY_DIR}/fmtargs_generated
-+            DEPENDS ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py
-+            COMMAND sed '/Everything/,$$d' fmtargs.h > fmtargs.h.tmp
-+            COMMAND ${PYTHON_EXE} ${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py >> fmtargs.h.tmp
-+            COMMAND mv fmtargs.h.tmp fmtargs.h
-+            COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/fmtargs_generated
-+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src")
-+    endif ()
++        OUTPUT "${CMAKE_BINARY_DIR}/fmtargs_generated"
++        DEPENDS "${CMAKE_SOURCE_DIR}/utils/generate-fmtargs.py" "${CMAKE_BINARY_DIR}/generate_fmtargs_wrapper.py"
++        COMMAND "${PYTHON_EXE}" "${CMAKE_BINARY_DIR}/generate_fmtargs_wrapper.py"
++        COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_BINARY_DIR}/fmtargs_generated"
++        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/src"
++        VERBATIM)
      add_custom_target(generate_fmtargs_h DEPENDS ${CMAKE_BINARY_DIR}/fmtargs_generated)
  else ()
      # Fake targets
-@@ -371,11 +411,21 @@ else ()
+@@ -371,11 +416,21 @@ else ()
      add_custom_target(generate_fmtargs_h)
  endif ()
  
@@ -1108,10 +1125,10 @@ index 54824e2..074fb6f 100644
 +        COMMAND ${CMAKE_COMMAND} -E echo "")
 +endif()
 diff --git a/src/modules/lua/CMakeLists.txt b/src/modules/lua/CMakeLists.txt
-index 6b8d40a..cd19dae 100644
+index 6b8d40a..5b33827 100644
 --- a/src/modules/lua/CMakeLists.txt
 +++ b/src/modules/lua/CMakeLists.txt
-@@ -1,33 +1,57 @@
+@@ -1,33 +1,63 @@
 -project(valkeylua)
 +project(valkeylua LANGUAGES C)
  
@@ -1128,6 +1145,12 @@ index 6b8d40a..cd19dae 100644
 -    debug_lua.c
 -    list.c)
 +if(MSVC)
++    file(GLOB LUA_ENGINE_HDRS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/*.h")
++    foreach(H IN LISTS LUA_ENGINE_HDRS)
++        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${H}" CONTENT)
++        string(REPLACE "../../valkeymodule.h" "valkeymodule.h" CONTENT "${CONTENT}")
++        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${H}" "${CONTENT}")
++    endforeach()
 +    foreach(F engine_lua.c script_lua.c function_lua.c debug_lua.c list.c)
 +        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${F}" CONTENT)
 +        string(REPLACE "../../valkeymodule.h" "valkeymodule.h" CONTENT "${CONTENT}")
@@ -1154,14 +1177,14 @@ index 6b8d40a..cd19dae 100644
      add_library(valkeylua STATIC "${LUA_ENGINE_SRCS}")
      target_link_libraries(valkeylua PUBLIC lualib fpconv)
 -    target_include_directories(valkeylua PUBLIC ../../../deps/lua/src)
-+    target_include_directories(valkeylua PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" ../../../deps/lua/src)
++    target_include_directories(valkeylua PUBLIC "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" ../../../deps/lua/src)
 +    target_compile_definitions(valkeylua PUBLIC STATIC_LUA=1)
  else ()
      message(STATUS "Building DYNAMIC LUA module")
      add_library(valkeylua SHARED "${LUA_ENGINE_SRCS}")
      target_link_libraries(valkeylua PRIVATE lualib fpconv)
 -    target_include_directories(valkeylua PRIVATE ../../../deps/lua/src)
-+    target_include_directories(valkeylua PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" ../../../deps/lua/src)
++    target_include_directories(valkeylua PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}" ../../../deps/lua/src)
 +    target_compile_definitions(valkeylua PRIVATE STATIC_LUA=0)
  endif ()
  
