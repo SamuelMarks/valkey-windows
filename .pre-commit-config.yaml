@@ -12,21 +12,39 @@ repos:
       - id: check-case-conflict
       - id: check-merge-conflict
       - id: end-of-file-fixer
-        exclude: '(?i)(\.(cmd|bat|ps1|patch|diff|c|h))$'
+        exclude: '(?i)(\.(cmd|bat|ps1))$'
       - id: trailing-whitespace
-        exclude: '(?i)(\.(cmd|bat|ps1|patch|diff|c|h))$'
+        exclude: '(?i)(\.(cmd|bat|ps1))$'
 
   - repo: local
     hooks:
+      - id: forbid-patch-and-diff-files
+        name: Forbid .patch and .diff files in valkey-windows
+        language: fail
+        entry: "Patch and diff files (*.patch, *.diff) are forbidden; use out-of-tree CMake + cdd-c-transform + auto-win-msvc."
+        files: '(?i)\.(patch|diff)$'
+
+      - id: forbid-vendored-auto-win-msvc
+        name: Forbid vendored auto-win-msvc directory
+        language: fail
+        entry: "Vendoring auto-win-msvc/ is forbidden; consume canonical auto-win-msvc via FetchContent."
+        files: '^auto-win-msvc/'
+
+      - id: forbid-git-apply-and-patch-command
+        name: Forbid git apply and PATCH_COMMAND in build/CI files
+        language: pygrep
+        entry: '(git\s+apply|PATCH_COMMAND)'
+        exclude: '^(\.pre-commit-config\.yaml|README\.md|scripts/.*\.py|tests/test_precommit_hooks\.py)$'
+
       - id: forbid-c-headers-and-sources
         name: Forbid new .c and .h files in valkey-windows
         language: fail
-        entry: "Direct .c/.h edits or additions are forbidden in valkey-windows; patch valkey CMake and use ../auto-win-msvc."
+        entry: "Direct .c/.h edits or additions are forbidden in valkey-windows; build out-of-tree via CMake and auto-win-msvc."
         files: '(?i)\.(c|h|h\.in)$'
         exclude: '^tests/test_issue_1\.c$'
 
       - id: enforce-gitattributes
-        name: Enforce .gitattributes line endings & encoding
+        name: Enforce .gitattributes line endings, encoding & zero-patch hygiene
         entry: python3 scripts/enforce_gitattributes.py --fix
         language: system
         pass_filenames: true

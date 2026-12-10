@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import glob
 import os
 import re
 import subprocess
@@ -11,13 +12,28 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import yaml
+
 from scripts import build as build_script
 from scripts import enforce_gitattributes, precommit_matrix, validate_workflows
 from scripts import test as test_script
+from scripts.errors import ValkeyScriptError, ValkeyScriptErrorCode
 
 CRLF = bytes([13, 10])
 LF = bytes([10])
 CR = bytes([13])
+
+
+class TestTypedErrors(unittest.TestCase):
+    """Test suite for ``scripts/errors.py``."""
+
+    def test_error_enum_and_exception(self) -> None:
+        """Verify enum values and typed exception attributes."""
+        err = ValkeyScriptError(ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION, "patch forbidden")
+        self.assertEqual(err.code, ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION)
+        self.assertEqual(err.message, "patch forbidden")
+        self.assertEqual(str(err), "patch forbidden")
+        self.assertEqual(int(ValkeyScriptErrorCode.OK), 0)
 
 
 class TestEnforceGitattributes(unittest.TestCase):
@@ -41,6 +57,38 @@ class TestEnforceGitattributes(unittest.TestCase):
         normalized = enforce_gitattributes.normalize_line_endings(raw, "lf")
         expected = b"line1" + LF + b"line2" + LF + b"line3" + LF + b"line4"
         self.assertEqual(normalized, expected)
+
+    def test_zero_patch_file_detection(self) -> None:
+        """Verify rejection of ``*.patch``, ``*.diff``, ``auto-win-msvc/``, and ``git apply``."""
+        patch_errs = enforce_gitattributes.check_zero_patch_file("patches/0001-win.patch")
+        self.assertEqual(len(patch_errs), 1)
+        self.assertEqual(patch_errs[0].code, ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION)
+
+        diff_errs = enforce_gitattributes.check_zero_patch_file("foo.DIFF")
+        self.assertEqual(len(diff_errs), 1)
+
+        awm_errs = enforce_gitattributes.check_zero_patch_file("auto-win-msvc/CMakeLists.txt")
+        self.assertEqual(len(awm_errs), 1)
+
+        passed_p, issues_p = enforce_gitattributes.inspect_and_fix_file("bad.patch", {})
+        self.assertFalse(passed_p)
+        self.assertIn("Forbidden patch/diff", issues_p[0])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_cmake = os.path.join(tmpdir, "CMakeLists.txt")
+            with open(bad_cmake, "w", encoding="utf-8") as handle:
+                handle.write("ExternalProject_Add(foo PATCH_COMMAND git apply x)\n")
+            errs = enforce_gitattributes.check_zero_patch_file(bad_cmake)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("PATCH_COMMAND", errs[0].message)
+
+            clean_cmake = os.path.join(tmpdir, "Clean.cmake")
+            with open(clean_cmake, "w", encoding="utf-8") as handle:
+                handle.write('message(STATUS "clean out-of-tree")\n')
+            self.assertEqual(enforce_gitattributes.check_zero_patch_file(clean_cmake), [])
+
+            with patch("builtins.open", side_effect=OSError("unreadable")):
+                self.assertEqual(enforce_gitattributes.check_zero_patch_file(clean_cmake), [])
 
     def test_inspect_and_fix_nonexistent_file(self) -> None:
         """Verify nonexistent files are skipped cleanly."""
@@ -129,7 +177,7 @@ class TestEnforceGitattributes(unittest.TestCase):
     def test_inspect_lf_enforcement(self) -> None:
         """Verify LF line-ending enforcement in check and fix modes."""
         with tempfile.NamedTemporaryFile(delete=False) as tmp:
-            tmp.write(b"patch header" + LF + b"--- a/file" + LF)
+            tmp.write(b"script header" + LF + b"echo ok" + LF)
             tmp.flush()
             path = tmp.name
 
@@ -142,7 +190,7 @@ class TestEnforceGitattributes(unittest.TestCase):
             self.assertEqual(issues, [])
 
             with open(path, "wb") as handle:
-                handle.write(b"patch header" + CRLF + b"--- a/file" + LF)
+                handle.write(b"script header" + CRLF + b"echo ok" + LF)
 
             passed, issues = enforce_gitattributes.inspect_and_fix_file(
                 path,
@@ -276,6 +324,9 @@ class TestEnforceGitattributes(unittest.TestCase):
                 self.assertEqual(enforce_gitattributes.main(["--fix", path]), 1)
                 self.assertEqual(enforce_gitattributes.main(["--check", path]), 0)
 
+                mock_query.return_value = {"forbidden.patch": {}}
+                self.assertEqual(enforce_gitattributes.main(["--fix", "forbidden.patch"]), 1)
+
             with patch.object(enforce_gitattributes, "get_tracked_files", return_value=[]):
                 self.assertEqual(enforce_gitattributes.main(["--verbose"]), 0)
                 self.assertEqual(enforce_gitattributes.main([]), 0)
@@ -293,6 +344,35 @@ class TestPrecommitMatrix(unittest.TestCase):
         self.assertEqual(sample_env, {"KEEP_ME": "1"})
 
         precommit_matrix.sanitize_git_env(None)
+
+    def test_verify_zero_patch_layout(self) -> None:
+        """Verify zero-patch and zero-vendoring directory validation."""
+        with tempfile.TemporaryDirectory() as td:
+            precommit_matrix.verify_zero_patch_layout(td)
+
+            os.makedirs(os.path.join(td, "patches"))
+            with self.assertRaises(ValkeyScriptError) as ctx_p:
+                precommit_matrix.verify_zero_patch_layout(td)
+            self.assertEqual(ctx_p.exception.code, ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION)
+            os.rmdir(os.path.join(td, "patches"))
+
+            os.makedirs(os.path.join(td, "auto-win-msvc"))
+            with self.assertRaises(ValkeyScriptError) as ctx_a:
+                precommit_matrix.verify_zero_patch_layout(td)
+            self.assertEqual(ctx_a.exception.code, ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION)
+
+    def test_default_wineprefix(self) -> None:
+        """Verify isolated ``wine_valkey_windows`` prefix resolution."""
+        with patch.dict(os.environ, {"TMPDIR": "/var/folders/xy/"}, clear=False):
+            self.assertEqual(
+                precommit_matrix.get_default_wineprefix(),
+                "/var/folders/xy/wine_valkey_windows",
+            )
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                precommit_matrix.get_default_wineprefix(),
+                "/tmp/wine_valkey_windows",
+            )
 
     def test_is_tool(self) -> None:
         """Verify executable lookup helper."""
@@ -374,6 +454,7 @@ class TestPrecommitMatrix(unittest.TestCase):
                 msvc_path, env = result
                 self.assertEqual(msvc_path, td)
                 self.assertIn(bin_dir, env["PATH"])
+                self.assertIn("wine_valkey_windows", env["WINEPREFIX"])
                 self.assertEqual(mock_run.call_count, 2)
 
         with tempfile.TemporaryDirectory() as td_alt:
@@ -408,23 +489,31 @@ class TestPrecommitMatrix(unittest.TestCase):
                 self.assertEqual(bare_result[1]["PATH"], "/usr/bin")
 
     @patch("os.name", "nt")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("scripts.precommit_matrix.find_cmake_source_dir", return_value=None)
-    def test_run_build_no_cmake(self, _mock_find: MagicMock) -> None:
+    def test_run_build_no_cmake(
+        self,
+        _mock_find: MagicMock,
+        _mock_verify: MagicMock,
+    ) -> None:
         """Verify ``run_build`` skips cleanly when no ``CMakeLists.txt`` exists."""
         self.assertEqual(precommit_matrix.run_build(), 0)
 
     @patch("os.name", "nt")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("scripts.precommit_matrix.find_cmake_source_dir", return_value=".")
     @patch("scripts.precommit_matrix.has_native_msvc", return_value=False)
     def test_run_build_windows_missing_msvc(
         self,
         _mock_has_msvc: MagicMock,
         _mock_find: MagicMock,
+        _mock_verify: MagicMock,
     ) -> None:
         """Verify ``run_build`` skips on Windows when ``cl.exe`` is absent."""
         self.assertEqual(precommit_matrix.run_build(), 0)
 
     @patch("os.name", "nt")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("scripts.precommit_matrix.find_cmake_source_dir", return_value=".")
     @patch("scripts.precommit_matrix.has_native_msvc", return_value=True)
     @patch("os.makedirs")
@@ -435,23 +524,28 @@ class TestPrecommitMatrix(unittest.TestCase):
         _mock_makedirs: MagicMock,
         _mock_has_msvc: MagicMock,
         _mock_find: MagicMock,
+        _mock_verify: MagicMock,
     ) -> None:
-        """Verify native Windows MSVC configure and build invocation."""
+        """Verify native Windows MSVC configure and ``-j4`` build invocation."""
         self.assertEqual(precommit_matrix.run_build(), 0)
         self.assertEqual(mock_run_cmd.call_count, 2)
+        self.assertIn("-j4", mock_run_cmd.call_args_list[1].args[0])
 
     @patch("os.name", "posix")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("scripts.precommit_matrix.find_cmake_source_dir", return_value=".")
     @patch("scripts.precommit_matrix.get_msvc_wine_env", return_value=None)
     def test_run_build_posix_missing_wine(
         self,
         _mock_wine: MagicMock,
         _mock_find: MagicMock,
+        _mock_verify: MagicMock,
     ) -> None:
         """Verify ``run_build`` skips on POSIX when Wine MSVC is unavailable."""
         self.assertEqual(precommit_matrix.run_build(), 0)
 
     @patch("os.name", "posix")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("scripts.precommit_matrix.find_cmake_source_dir", return_value=".")
     @patch("scripts.precommit_matrix.get_msvc_wine_env", return_value=("/mock/msvc", {"PATH": ""}))
     @patch("os.makedirs")
@@ -462,12 +556,14 @@ class TestPrecommitMatrix(unittest.TestCase):
         _mock_makedirs: MagicMock,
         _mock_wine: MagicMock,
         _mock_find: MagicMock,
+        _mock_verify: MagicMock,
     ) -> None:
         """Verify POSIX Wine build both with and without ``cl`` on ``PATH``."""
         with patch.object(precommit_matrix, "is_tool", return_value=True):
             self.assertEqual(precommit_matrix.run_build(), 0)
             cfg_args = mock_run_cmd.call_args_list[0].args[0]
             self.assertIn("-DCMAKE_CXX_COMPILER=cl", cfg_args)
+            self.assertIn("-j4", mock_run_cmd.call_args_list[1].args[0])
 
         mock_run_cmd.reset_mock()
         with patch.object(precommit_matrix, "is_tool", return_value=False):
@@ -476,41 +572,56 @@ class TestPrecommitMatrix(unittest.TestCase):
             self.assertNotIn("-DCMAKE_CXX_COMPILER=cl", cfg_args_no_cxx)
 
     @patch("os.name", "nt")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("os.path.exists", return_value=False)
-    def test_run_test_windows_missing_build_dir(self, _mock_exists: MagicMock) -> None:
+    def test_run_test_windows_missing_build_dir(
+        self,
+        _mock_exists: MagicMock,
+        _mock_verify: MagicMock,
+    ) -> None:
         """Verify ``run_test`` skips on Windows when ``build_msvc`` is missing."""
         self.assertEqual(precommit_matrix.run_test(), 0)
 
     @patch("os.name", "nt")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("os.path.exists", return_value=True)
     @patch("scripts.precommit_matrix.run_cmd")
     def test_run_test_windows_success(
         self,
         mock_run_cmd: MagicMock,
         _mock_exists: MagicMock,
+        _mock_verify: MagicMock,
     ) -> None:
         """Verify CTest invocation on Windows."""
         self.assertEqual(precommit_matrix.run_test(), 0)
         mock_run_cmd.assert_called_once()
 
     @patch("os.name", "posix")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("os.path.exists", return_value=False)
-    def test_run_test_posix_missing_build_dir(self, _mock_exists: MagicMock) -> None:
+    def test_run_test_posix_missing_build_dir(
+        self,
+        _mock_exists: MagicMock,
+        _mock_verify: MagicMock,
+    ) -> None:
         """Verify ``run_test`` skips on POSIX when ``build_msvc_wine`` is missing."""
         self.assertEqual(precommit_matrix.run_test(), 0)
 
     @patch("os.name", "posix")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("os.path.exists", return_value=True)
     @patch("scripts.precommit_matrix.get_msvc_wine_env", return_value=None)
     def test_run_test_posix_missing_wine(
         self,
         _mock_wine: MagicMock,
         _mock_exists: MagicMock,
+        _mock_verify: MagicMock,
     ) -> None:
         """Verify ``run_test`` skips on POSIX when Wine MSVC is unavailable."""
         self.assertEqual(precommit_matrix.run_test(), 0)
 
     @patch("os.name", "posix")
+    @patch("scripts.precommit_matrix.verify_zero_patch_layout")
     @patch("os.path.exists", return_value=True)
     @patch("scripts.precommit_matrix.get_msvc_wine_env", return_value=("/mock/msvc", {}))
     @patch("os.walk")
@@ -521,6 +632,7 @@ class TestPrecommitMatrix(unittest.TestCase):
         mock_walk: MagicMock,
         _mock_wine: MagicMock,
         _mock_exists: MagicMock,
+        _mock_verify: MagicMock,
     ) -> None:
         """Verify ``WINEPATH`` runtime DLL discovery and CTest execution on POSIX."""
         mock_walk.return_value = [
@@ -534,8 +646,8 @@ class TestPrecommitMatrix(unittest.TestCase):
         self.assertIn("debug_nonredist", passed_env["WINEPATH"])
         self.assertIn("Windows Kits", passed_env["WINEPATH"])
 
-    def test_entry_wrappers_and_path_helper(self) -> None:
-        """Verify ``scripts/build.py`` and ``scripts/test.py`` path setup and entrypoints."""
+    def test_entry_wrappers_and_error_handling(self) -> None:
+        """Verify ``scripts/build.py`` and ``scripts/test.py`` path setup and typed errors."""
         custom_build_paths: list[str] = []
         root_b = build_script.ensure_repo_root_on_path(custom_build_paths)
         self.assertEqual(custom_build_paths, [root_b])
@@ -556,11 +668,43 @@ class TestPrecommitMatrix(unittest.TestCase):
             mock_b.assert_called_once_with("wine")
 
         with (
+            patch.object(
+                precommit_matrix,
+                "run_build",
+                side_effect=ValkeyScriptError(
+                    ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION,
+                    "patch dir present",
+                ),
+            ),
+            patch.object(sys, "argv", ["build.py"]),
+        ):
+            self.assertEqual(
+                build_script.main(),
+                int(ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION),
+            )
+
+        with (
             patch.object(precommit_matrix, "run_test", return_value=0) as mock_t,
             patch.object(sys, "argv", ["test.py"]),
         ):
             self.assertEqual(test_script.main(), 0)
             mock_t.assert_called_once_with(None)
+
+        with (
+            patch.object(
+                precommit_matrix,
+                "run_test",
+                side_effect=ValkeyScriptError(
+                    ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION,
+                    "vendored dir present",
+                ),
+            ),
+            patch.object(sys, "argv", ["test.py"]),
+        ):
+            self.assertEqual(
+                test_script.main(),
+                int(ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION),
+            )
 
     @patch("scripts.precommit_matrix.run_build", return_value=0)
     @patch("scripts.precommit_matrix.run_test", return_value=0)
@@ -569,7 +713,7 @@ class TestPrecommitMatrix(unittest.TestCase):
         _mock_test: MagicMock,
         _mock_build: MagicMock,
     ) -> None:
-        """Verify CLI dispatch and exit status handling in ``precommit_matrix.main``."""
+        """Verify CLI dispatch and typed error exit codes in ``precommit_matrix.main``."""
         for argv, expected_code in (
             (["precommit_matrix.py"], 1),
             (["precommit_matrix.py", "build"], 0),
@@ -580,9 +724,24 @@ class TestPrecommitMatrix(unittest.TestCase):
                 precommit_matrix.main()
             self.assertEqual(ctx.exception.code, expected_code)
 
+        with (
+            patch.object(
+                precommit_matrix,
+                "run_build",
+                side_effect=ValkeyScriptError(
+                    ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION,
+                    "patches found",
+                ),
+            ),
+            patch.object(sys, "argv", ["precommit_matrix.py", "build"]),
+            self.assertRaises(SystemExit) as err_ctx,
+        ):
+            precommit_matrix.main()
+        self.assertEqual(err_ctx.exception.code, int(ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION))
+
 
 class TestPackagingAndArchitecture(unittest.TestCase):
-    """Test suite verifying CPack syntax, CMake modernization, patch policy, and CI workflow."""
+    """Test suite verifying zero-patch layout, CMake modernization, Doxygen, and CI workflow."""
 
     FORBIDDEN_GLOBALS_PATTERN = re.compile(
         r"^\s*(?:include_directories|link_libraries|link_directories|"
@@ -614,205 +773,129 @@ class TestPackagingAndArchitecture(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"Syntax error in {cfg_name}: {proc.stderr}")
 
-    def test_patch_cpack_escaping_and_policy(self) -> None:
-        """Verify NSIS escaping, CMake-only hunks, and unpinned ``auto-win-msvc`` master."""
+    def test_zero_patch_and_precommit_hooks_policy(self) -> None:
+        """Verify ``patches/`` and vendored ``auto-win-msvc/`` are deleted and forbidden."""
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         self.assertFalse(
-            os.path.exists(os.path.join(repo_root, "patch_auto_win_msvc.cmake")),
-            "patch_auto_win_msvc.cmake must not exist; use unpatched ../auto-win-msvc master",
+            os.path.exists(os.path.join(repo_root, "patches")),
+            "patches/ directory must not exist in valkey-windows",
+        )
+        self.assertFalse(
+            os.path.exists(os.path.join(repo_root, "auto-win-msvc")),
+            "Vendored auto-win-msvc/ directory must not exist in valkey-windows",
+        )
+        self.assertEqual(
+            glob.glob(os.path.join(repo_root, "**", "*.patch"), recursive=True),
+            [],
+        )
+        self.assertEqual(
+            glob.glob(os.path.join(repo_root, "**", "*.diff"), recursive=True),
+            [],
         )
 
-        patch_path = os.path.join(repo_root, "patches", "0001-Windows-native-builds.patch")
-        self.assertTrue(os.path.isfile(patch_path))
+        precommit_path = os.path.join(repo_root, ".pre-commit-config.yaml")
+        with open(precommit_path, encoding="utf-8") as handle:
+            precommit_cfg = yaml.safe_load(handle)
 
-        with open(patch_path, encoding="utf-8") as handle:
-            content = handle.read()
+        local_hooks: dict[str, dict[str, object]] = {}
+        for repo_entry in precommit_cfg["repos"]:
+            if repo_entry.get("repo") == "local":
+                for hook in repo_entry["hooks"]:
+                    local_hooks[str(hook["id"])] = hook
+
+        self.assertIn("forbid-patch-and-diff-files", local_hooks)
+        self.assertIn("forbid-vendored-auto-win-msvc", local_hooks)
+        self.assertIn("forbid-git-apply-and-patch-command", local_hooks)
+        self.assertIn("forbid-c-headers-and-sources", local_hooks)
+
+        with open(os.path.join(repo_root, "release.bat"), encoding="utf-8") as handle:
+            release_bat = handle.read()
+        self.assertNotIn("git apply", release_bat)
+        self.assertNotIn(".patch", release_bat)
+        self.assertNotIn("auto-win-msvc", release_bat)
+
+    def test_out_of_tree_modern_cmake_and_targets(self) -> None:
+        """Verify target-scoped modern CMake, certified ``auto-win-msvc`` SHA, and stack size."""
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        cmake_files = [
+            os.path.join(repo_root, "CMakeLists.txt"),
+            os.path.join(repo_root, "tests", "CMakeLists.txt"),
+            *sorted(glob.glob(os.path.join(repo_root, "cmake", "*.cmake"))),
+        ]
+        combined_cmake = ""
+        for full_path in cmake_files:
+            with open(full_path, encoding="utf-8") as handle:
+                content = handle.read()
+            combined_cmake += content + "\n"
+
+            self.assertIsNone(
+                self.FORBIDDEN_GLOBALS_PATTERN.search(content),
+                f"Forbidden global CMake command in {full_path}",
+            )
+            self.assertIsNone(
+                self.FORBIDDEN_FLAGS_PATTERN.search(content),
+                f"Forbidden CMAKE_C_FLAGS mutation in {full_path}",
+            )
+            self.assertNotIn("PATCH_COMMAND", content)
+            self.assertNotIn("git apply", content)
+            for match in self.TARGET_CMD_PATTERN.finditer(content):
+                self.assertRegex(
+                    match.group(2),
+                    r"\b(?:PRIVATE|PUBLIC|INTERFACE)\b",
+                    f"Missing visibility keyword in {full_path}: {match.group(0)}",
+                )
+
+        self.assertIn("7c663269c7d511fc4a0f3e33bd6a20d6fde66a55", combined_cmake)
+        self.assertIn("FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC", combined_cmake)
+        self.assertIn("AutoWinMsvcTransform.cmake", combined_cmake)
+        self.assertIn("auto_win_msvc_transform_sources(", combined_cmake)
+        self.assertIn("/STACK:8388608", combined_cmake)
+        self.assertIn("valkey-server", combined_cmake)
+        self.assertIn("valkey-cli", combined_cmake)
+        self.assertIn("valkey-benchmark", combined_cmake)
+        self.assertIn("valkey-check-rdb", combined_cmake)
+        self.assertIn("valkey-check-aof", combined_cmake)
+        self.assertIn("test_upstream_immutability", combined_cmake)
 
         bs = chr(92)
         dq = chr(34)
-        self.assertNotIn(
-            f"${bs}{dq}$INSTDIR{bs}bin{bs}valkey-service.exe${bs}{dq}",
-            content,
-            "Found invalid NSIS command string in patch file",
-        )
-        self.assertIn(f"{bs * 4}bin{bs * 4}valkey-service.exe", content)
-        self.assertIn(f"{bs * 3}{dq}", content)
-        self.assertIn("GIT_TAG        master", content)
-        self.assertIn('AUTO_WIN_MSVC_CRT "Shared"', content)
-        self.assertIn("EXCLUDE_FROM_ALL", content)
+        self.assertIn(f"{bs * 4}bin{bs * 4}valkey-service.exe", combined_cmake)
+        self.assertIn(f"{bs * 3}{dq}", combined_cmake)
 
-        diff_targets = re.findall(r"^\+\+\+ b/(.+)$", content, flags=re.MULTILINE)
-        self.assertGreater(len(diff_targets), 0)
-        for target_file in diff_targets:
-            self.assertTrue(
-                target_file.endswith(("CMakeLists.txt", ".cmake")),
-                f"Patch must only modify CMake files, found: {target_file}",
-            )
-
-        c_diff = subprocess.run(
-            ["git", "diff", "HEAD", "--", "*.c", "*.h"],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(c_diff.stdout, "", "No edits to .c/.h files are permitted")
-
-    def test_repo_and_patch_modern_cmake(self) -> None:
-        """Verify target-scoped CMake commands and visibility keywords in repo and patch."""
+    def test_c_test_harness_doxygen_and_typed_error_enum(self) -> None:
+        """Verify 100% Doxygen ``/** ... */`` coverage and typed error enum in ``tests/*.c``."""
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        for rel_path in ("CMakeLists.txt", os.path.join("tests", "CMakeLists.txt")):
-            full_path = os.path.join(repo_root, rel_path)
-            with open(full_path, encoding="utf-8") as handle:
-                content = handle.read()
+        c_path = os.path.join(repo_root, "tests", "test_issue_1.c")
+        with open(c_path, encoding="utf-8") as handle:
+            c_src = handle.read()
 
-            self.assertIsNone(self.FORBIDDEN_GLOBALS_PATTERN.search(content))
-            self.assertIsNone(self.FORBIDDEN_FLAGS_PATTERN.search(content))
-            for match in self.TARGET_CMD_PATTERN.finditer(content):
-                self.assertRegex(match.group(2), r"\b(?:PRIVATE|PUBLIC|INTERFACE)\b")
+        self.assertIn("@file test_issue_1.c", c_src)
+        self.assertIn("typedef enum valkey_test_error_t", c_src)
 
-        with open(os.path.join(repo_root, "tests", "CMakeLists.txt"), encoding="utf-8") as handle:
-            tests_cmake = handle.read()
-        self.assertNotIn("project(", tests_cmake)
-        self.assertNotIn("enable_testing(", tests_cmake)
-        self.assertNotIn("SanityCheck", tests_cmake)
-
-        patch_path = os.path.join(repo_root, "patches", "0001-Windows-native-builds.patch")
-        with open(patch_path, encoding="utf-8") as handle:
-            added_cmake = "".join(
-                line[1:] for line in handle if line.startswith("+") and not line.startswith("+++")
+        fn_defs = list(
+            re.finditer(
+                r"(?:^|\n)(?:static\s+[a-zA-Z_][a-zA-Z0-9_\s\*]*|int)\s+"
+                r"([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^;]*?\)\s*\{",
+                c_src,
             )
-
-        self.assertIsNone(self.FORBIDDEN_GLOBALS_PATTERN.search(added_cmake))
-        self.assertIsNone(self.FORBIDDEN_FLAGS_PATTERN.search(added_cmake))
-        self.assertIn("AUTO_WIN_MSVC_BUILD_TESTING OFF", added_cmake)
-        self.assertIn("add_library(valkey_msvc_compat INTERFACE)", added_cmake)
-        self.assertNotIn("win_kill", added_cmake)
-
-        for match in self.TARGET_CMD_PATTERN.finditer(added_cmake):
-            self.assertRegex(match.group(2), r"\b(?:PRIVATE|PUBLIC|INTERFACE)\b")
-
-    def test_patch_fmtargs_command_and_lua_headers(self) -> None:
-        """Verify ``generate_fmtargs_h`` CMake escaping/execution and Lua 64-bit header patching."""
-        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        patch_path = os.path.join(repo_root, "patches", "0001-Windows-native-builds.patch")
-        with open(patch_path, encoding="utf-8") as handle:
-            added_lines = [
-                line[1:] for line in handle if line.startswith("+") and not line.startswith("+++")
-            ]
-        added_cmake = "".join(added_lines)
-
-        self.assertNotIn("CMAKE_HOST_WIN32", added_cmake)
-        self.assertIn("LUA_ENGINE_HDRS", added_cmake)
-        self.assertIn(
-            '"${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"',
-            added_cmake,
         )
-
-        command_lines = [line for line in added_lines if line.lstrip().startswith("COMMAND ")]
-        self.assertGreater(len(command_lines), 0)
-        unescaped_ctrl = re.compile(r"(?<!\\)\\[nrt]")
-        for cmd_line in command_lines:
-            self.assertIsNone(
-                unescaped_ctrl.search(cmd_line),
-                f"CMake COMMAND contains literal newline/tab escape hazard: {cmd_line!r}",
+        self.assertGreaterEqual(len(fn_defs), 10)
+        for fn_match in fn_defs:
+            fn_name = fn_match.group(1)
+            prefix = c_src[max(0, fn_match.start() - 600) : fn_match.start()]
+            self.assertIn(
+                "*/",
+                prefix,
+                f"Missing Doxygen comment block before C function '{fn_name}'",
             )
-
-        py_wrappers = re.findall(
-            r'file\(WRITE "\$\{CMAKE_BINARY_DIR\}/generate_fmtargs_wrapper\.py" '
-            r"\[\[\n(.*?)\n\]\]\)",
-            added_cmake,
-            flags=re.DOTALL,
-        )
-        self.assertEqual(len(py_wrappers), 1)
-        wrapper_code = py_wrappers[0]
-        self.assertIn(
-            'COMMAND "${PYTHON_EXE}" "${CMAKE_BINARY_DIR}/generate_fmtargs_wrapper.py"',
-            added_cmake,
-        )
-        self.assertIn("VERBATIM)", added_cmake)
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            src_dir = os.path.join(tmpdir, "src")
-            utils_dir = os.path.join(tmpdir, "utils")
-            os.makedirs(src_dir)
-            os.makedirs(utils_dir)
-            wrapper_path = os.path.join(tmpdir, "generate_fmtargs_wrapper.py")
-            fmtargs_path = os.path.join(src_dir, "fmtargs.h")
-            gen_script = os.path.join(utils_dir, "generate-fmtargs.py")
-
-            with open(wrapper_path, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(wrapper_code + "\n")
-
-            with open(gen_script, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(
-                    "print('/* Everything below this line is automatically generated */')\n"
-                    "print('#define GENERATED_OK 1')\n"
-                    "print('#endif')\n"
-                )
-
-            initial_crlf = (
-                b"#ifndef FMTARGS_H"
-                + CRLF
-                + b"#define FMTARGS_H"
-                + CRLF
-                + b"/* Everything below this line is stale */"
-                + CRLF
-                + b"#define STALE_MACRO 1"
-                + CRLF
-                + b"#endif"
-                + CRLF
+            self.assertIn(
+                "@brief",
+                prefix,
+                f"Missing @brief Doxygen tag before C function '{fn_name}'",
             )
-            with open(fmtargs_path, "wb") as handle:
-                handle.write(initial_crlf)
-
-            res_ok = subprocess.run(
-                [sys.executable, wrapper_path],
-                cwd=src_dir,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-            with open(fmtargs_path, "rb") as handle:
-                regenerated = handle.read()
-            self.assertNotIn(CRLF, regenerated)
-            self.assertNotIn(b"/* /*", regenerated)
-            self.assertNotIn(b"STALE_MACRO", regenerated)
-            self.assertIn(b"#define GENERATED_OK 1\n#endif\n", regenerated)
-
-            no_marker = b"#ifndef FMTARGS_H\n#define FMTARGS_H\n"
-            with open(fmtargs_path, "wb") as handle:
-                handle.write(no_marker)
-            res_nomarker = subprocess.run(
-                [sys.executable, wrapper_path],
-                cwd=src_dir,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res_nomarker.returncode, 0, res_nomarker.stderr)
-            with open(fmtargs_path, "rb") as handle:
-                appended = handle.read()
-            self.assertTrue(appended.startswith(no_marker))
-            self.assertIn(b"#define GENERATED_OK 1\n#endif\n", appended)
-
-            with open(gen_script, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write("import sys\nsys.exit(2)\n")
-            res_fail = subprocess.run(
-                [sys.executable, wrapper_path],
-                cwd=src_dir,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertNotEqual(res_fail.returncode, 0)
-            with open(fmtargs_path, "rb") as handle:
-                after_fail = handle.read()
-            self.assertEqual(after_fail, appended)
 
     def test_ci_workflow_invariants(self) -> None:
-        """Verify CI workflow schema, WiX/NSIS setup, unpinned master, and QA + CTest gates."""
+        """Verify CI workflow schema, certified ``auto-win-msvc`` SHA, and zero-patch steps."""
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         wf_path = os.path.join(repo_root, ".github", "workflows", "release.yml")
         self.assertEqual(validate_workflows.validate_workflow_file(wf_path), [])
@@ -821,12 +904,14 @@ class TestPackagingAndArchitecture(unittest.TestCase):
             wf = handle.read()
 
         self.assertIn("repository: SamuelMarks/auto-win-msvc", wf)
-        self.assertIn("ref: master", wf)
+        self.assertIn("7c663269c7d511fc4a0f3e33bd6a20d6fde66a55", wf)
         self.assertIn("wixtoolset", wf)
         self.assertIn("makensis", wf)
-        self.assertIn("ctest --test-dir build_tests", wf)
+        self.assertIn("ctest --test-dir build_msvc2026", wf)
         self.assertIn("mypy --strict scripts tests", wf)
         self.assertIn("interrogate --fail-under=100", wf)
+        self.assertNotIn("git apply", wf)
+        self.assertNotIn(".patch", wf)
 
 
 class TestValidateWorkflows(unittest.TestCase):
@@ -839,7 +924,6 @@ class TestValidateWorkflows(unittest.TestCase):
         self.assertFalse(validate_workflows.is_valid_cron_expression(""))
 
         base_jobs = {"qa": {"runs-on": "ubuntu-latest", "steps": [{"run": "echo ok"}]}}
-        # Exact regression from commit 236c6be: commented-out cron leaving `schedule: None`
         null_schedule_doc = {"on": {"schedule": None}, "jobs": base_jobs}
         errors = validate_workflows.validate_workflow_data(null_schedule_doc)
         self.assertEqual(len(errors), 1)
@@ -857,6 +941,21 @@ class TestValidateWorkflows(unittest.TestCase):
             "jobs": base_jobs,
         }
         self.assertEqual(validate_workflows.validate_workflow_data(valid_schedule_doc), [])
+
+    def test_zero_patch_step_rejection(self) -> None:
+        """Verify workflow steps invoking ``git apply`` or ``.patch`` are rejected."""
+        patch_step_doc = {
+            "on": "push",
+            "jobs": {
+                "build": {
+                    "runs-on": "windows-latest",
+                    "steps": [{"run": "git apply ../patches/0001.patch"}],
+                }
+            },
+        }
+        errs = validate_workflows.validate_workflow_data(patch_step_doc)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("forbidden patch token", errs[0])
 
     def test_trigger_forms_and_filters(self) -> None:
         """Verify string, list, mapping, and invalid ``on`` trigger configurations."""

@@ -2,10 +2,10 @@
 # .github/workflows/release.yml - CI/CD Pipeline for Valkey Windows
 #
 # Runs Python static analysis (ruff, interrogate, mypy --strict, pytest 100%
-# branch coverage, pre-commit), compiles Valkey natively with MSVC (x86_64) on
-# windows-latest against the latest unpinned auto-win-msvc (master), executes
-# CTest and E2E functional tests, packages ZIP, NSIS (.exe), and WiX (.msi)
-# installers via CPack, and publishes GitHub Releases on version tags.
+# branch coverage, pre-commit), compiles pristine upstream Valkey out-of-tree
+# with MSVC (x86_64) on windows-latest via auto-win-msvc and cdd-c-transform,
+# executes CTest functional & immutability suites, packages ZIP, NSIS (.exe),
+# and WiX (.msi) installers via CPack, and publishes GitHub Releases on tags.
 # =============================================================================
 
 name: CI
@@ -25,14 +25,12 @@ on:
   pull_request:
     branches:
       - master
-#  schedule:
-#    - cron: '0 0 * * 0' # Weekly check for new releases
   workflow_dispatch:
     inputs:
       version:
         description: 'Valkey tag, branch, or SHA to build'
         required: false
-        default: 'unstable'
+        default: '9.1.3'
       valkey_ref:
         description: 'Alias for version'
         required: false
@@ -115,10 +113,10 @@ jobs:
     env:
       RAW_VERSION: ${{ github.event.inputs.version || github.event.inputs.valkey_ref || needs.check-upstream.outputs.version || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
     steps:
-      - name: Checkout Build Scripts
+      - name: Checkout valkey-windows
         uses: actions/checkout@v7
         with:
-          path: build-repo
+          path: valkey-windows
 
       - name: Determine Upstream Ref
         id: determine_ref
@@ -136,10 +134,10 @@ jobs:
                   $release = Invoke-RestMethod -Uri "https://api.github.com/repos/valkey-io/valkey/releases/latest" -Headers $headers
                   $ref = $release.tag_name
               } catch {
-                  $ref = "9.2.1"
+                  $ref = "9.1.3"
               }
               if ([string]::IsNullOrWhiteSpace($ref)) {
-                  $ref = "9.2.1"
+                  $ref = "9.1.3"
               }
           }
           $versionLabel = $ref
@@ -152,18 +150,18 @@ jobs:
           echo "UPSTREAM_REF=$ref" >> $env:GITHUB_ENV
           Write-Host "Resolved Valkey upstream ref: $ref (version: $versionLabel)"
 
-      - name: Checkout Valkey
+      - name: Checkout Pristine Upstream Valkey
         uses: actions/checkout@v7
         with:
           repository: valkey-io/valkey
           ref: ${{ env.UPSTREAM_REF }}
           path: valkey
 
-      - name: Checkout auto-win-msvc (latest master)
+      - name: Checkout auto-win-msvc (certified revision)
         uses: actions/checkout@v7
         with:
           repository: SamuelMarks/auto-win-msvc
-          ref: master
+          ref: 7c663269c7d511fc4a0f3e33bd6a20d6fde66a55
           path: auto-win-msvc
 
       - name: Install NSIS and WiX Toolset
@@ -213,114 +211,48 @@ jobs:
               exit 1
           }
 
-      - name: Apply Windows Build Patch
-        working-directory: valkey
-        run: git apply --ignore-whitespace ../build-repo/patches/0001-Windows-native-builds.patch
-
-      - name: Prepare Packaging Assets
+      - name: Prepare Out-of-Tree Packaging Assets
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path "valkey-windows\build_msvc2026" | Out-Null
           Write-Host "Downloading WinSW..."
-          Invoke-WebRequest -Uri "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe" -OutFile "valkey\valkey-service.exe"
-          Copy-Item "build-repo\packaging\valkey-service.xml" "valkey\valkey-service.xml" -Force
-          Copy-Item "valkey\COPYING" "valkey\COPYING.txt" -Force
-          New-Item -ItemType Directory -Force -Path "packaging" | Out-Null
-          Copy-Item "build-repo\packaging\wix_patch.xml" "packaging\wix_patch.xml" -Force
+          Invoke-WebRequest -Uri "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe" -OutFile "valkey-windows\build_msvc2026\valkey-service.exe"
 
-      - name: Configure CMake
-        working-directory: valkey
+      - name: Configure Out-of-Tree CMake
+        working-directory: valkey-windows
         shell: pwsh
         run: |
-          $configured = $false
-          foreach ($gen in @("Visual Studio 18 2026", "Visual Studio 19 2027", "Visual Studio 17 2022")) {
-              if (Test-Path build_msvc2026) {
-                  Remove-Item -Recurse -Force build_msvc2026
-              }
-              Write-Host "Attempting CMake configuration with generator: $gen"
-              cmake -G $gen -A x64 -B build_msvc2026 -S .
-              if ($LASTEXITCODE -eq 0) {
-                  $configured = $true
-                  break
-              }
-          }
-          if (-not $configured) {
-              if (Test-Path build_msvc2026) {
-                  Remove-Item -Recurse -Force build_msvc2026
-              }
-              cmake -A x64 -B build_msvc2026 -S .
-              if ($LASTEXITCODE -ne 0) {
-                  Remove-Item -Recurse -Force build_msvc2026 -ErrorAction SilentlyContinue
-                  cmake -B build_msvc2026 -S .
-                  if ($LASTEXITCODE -ne 0) {
-                      Write-Error "CMake configuration failed."
-                      exit 1
-                  }
-              }
+          $valkeySrc = (Resolve-Path "..\valkey").Path
+          $awmSrc = (Resolve-Path "..\auto-win-msvc").Path
+          cmake -A x64 -S . -B build_msvc2026 -DBUILD_TESTING=ON "-DVALKEY_SOURCE_DIR=$valkeySrc" "-DFETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC=$awmSrc"
+          if ($LASTEXITCODE -ne 0) {
+              Write-Error "CMake configuration failed."
+              exit 1
           }
 
-      - name: Build Valkey
-        working-directory: valkey
-        run: cmake --build build_msvc2026 --config Release
+      - name: Build Valkey Out-of-Tree
+        working-directory: valkey-windows
+        run: cmake --build build_msvc2026 --config Release -j4
+
+      - name: Run CTest Functional & Immutability Suite
+        working-directory: valkey-windows
+        run: ctest --test-dir build_msvc2026 -C Release --output-on-failure
 
       - name: Package with CPack
-        working-directory: valkey/build_msvc2026
+        working-directory: valkey-windows/build_msvc2026
         run: cpack -C Release
-
-      - name: Build and Run CTest Harness
-        shell: pwsh
-        run: |
-          $serverExe = (Resolve-Path "valkey\build_msvc2026\bin\Release\valkey-server.exe").Path
-          $cliExe = (Resolve-Path "valkey\build_msvc2026\bin\Release\valkey-cli.exe").Path
-          cmake -S build-repo -B build_tests -DBUILD_TESTING=ON "-DVALKEY_SERVER_EXE=$serverExe" "-DVALKEY_CLI_EXE=$cliExe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build_tests --config Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build_tests -C Release --output-on-failure
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: E2E Testing
-        working-directory: valkey
-        shell: cmd
-        run: |
-          set SERVER_EXE=build_msvc2026\bin\Release\valkey-server.exe
-          set CLI_EXE=build_msvc2026\bin\Release\valkey-cli.exe
-
-          if not exist "%SERVER_EXE%" exit /b 1
-          if not exist "%CLI_EXE%" exit /b 1
-
-          echo Starting Valkey Server...
-          start "Valkey Server" "%SERVER_EXE%"
-          ping 127.0.0.1 -n 4 > nul
-
-          echo Running tests...
-          "%CLI_EXE%" PING > test_output.txt
-          findstr "PONG" test_output.txt > nul || (type test_output.txt & taskkill /f /im valkey-server.exe & exit /b 1)
-
-          "%CLI_EXE%" SET mykey "Hello Windows" > test_output.txt
-          findstr "OK" test_output.txt > nul || (type test_output.txt & taskkill /f /im valkey-server.exe & exit /b 1)
-
-          "%CLI_EXE%" GET mykey > test_output.txt
-          findstr "Hello Windows" test_output.txt > nul || (type test_output.txt & taskkill /f /im valkey-server.exe & exit /b 1)
-
-          "%CLI_EXE%" KEYS * > test_output.txt
-          findstr "mykey" test_output.txt > nul || (type test_output.txt & taskkill /f /im valkey-server.exe & exit /b 1)
-
-          "%CLI_EXE%" FLUSHDB > test_output.txt
-          findstr "OK" test_output.txt > nul || (type test_output.txt & taskkill /f /im valkey-server.exe & exit /b 1)
-
-          echo Tests passed!
-          taskkill /f /im valkey-server.exe
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v7
         with:
           name: Valkey-Windows-Binaries
           path: |
-            valkey/build_msvc2026/Valkey-*.zip
-            valkey/build_msvc2026/Valkey-*.msi
-            valkey/build_msvc2026/Valkey-*.exe
-            valkey/build_msvc2026/bin/Release/valkey-server.exe
-            valkey/build_msvc2026/bin/Release/valkey-cli.exe
+            valkey-windows/build_msvc2026/Valkey-*.zip
+            valkey-windows/build_msvc2026/Valkey-*.msi
+            valkey-windows/build_msvc2026/Valkey-*.exe
+            valkey-windows/build_msvc2026/bin/Release/valkey-server.exe
+            valkey-windows/build_msvc2026/bin/Release/valkey-cli.exe
+            valkey-windows/build_msvc2026/bin/Release/valkey-benchmark.exe
 
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'schedule'
@@ -330,10 +262,11 @@ jobs:
           name: Valkey ${{ env.VERSION }} for Windows
           prerelease: ${{ contains(env.VERSION, 'unstable') || contains(env.VERSION, 'rc') || contains(env.VERSION, 'alpha') || contains(env.VERSION, 'beta') }}
           files: |
-            valkey/build_msvc2026/Valkey-*.zip
-            valkey/build_msvc2026/Valkey-*.msi
-            valkey/build_msvc2026/Valkey-*.exe
-            valkey/build_msvc2026/bin/Release/valkey-server.exe
-            valkey/build_msvc2026/bin/Release/valkey-cli.exe
+            valkey-windows/build_msvc2026/Valkey-*.zip
+            valkey-windows/build_msvc2026/Valkey-*.msi
+            valkey-windows/build_msvc2026/Valkey-*.exe
+            valkey-windows/build_msvc2026/bin/Release/valkey-server.exe
+            valkey-windows/build_msvc2026/bin/Release/valkey-cli.exe
+            valkey-windows/build_msvc2026/bin/Release/valkey-benchmark.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

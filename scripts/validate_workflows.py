@@ -1,19 +1,28 @@
 #!/usr/bin/env python3
-"""Validate GitHub Actions workflow YAML files against structural schema rules.
+"""Validate GitHub Actions workflow YAML files against schema and zero-patch rules.
 
 Catches server-side GitHub Actions workflow parse errors before commit or push,
 including empty/null ``on.schedule`` triggers (which pass generic YAML syntax
 checks), malformed 5-field POSIX cron strings, invalid event filter lists,
-missing job execution definitions, and dangling ``needs`` job dependencies.
+missing job execution definitions, dangling ``needs`` job dependencies, and
+forbidden ``git apply`` / ``.patch`` / ``PATCH_COMMAND`` steps.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
 
 import yaml
+
+if __package__ in (None, ""):  # pragma: no cover
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from scripts.errors import ValkeyScriptError, ValkeyScriptErrorCode
+
+FORBIDDEN_STEP_RUN_RE = re.compile(r"(?:\bgit\s+apply\b|\bPATCH_COMMAND\b|\.patch\b|\.diff\b)")
 
 KNOWN_EVENTS: frozenset[str] = frozenset(
     {
@@ -228,6 +237,27 @@ def _validate_job_needs(job_id: str, needs_val: object, all_job_ids: frozenset[s
     return errors
 
 
+def _validate_step_zero_patch(job_id: str, step_idx: int, run_script: str) -> list[str]:
+    """Ensure a workflow ``run`` step does not invoke forbidden patch commands.
+
+    Args:
+        job_id: Workflow job identifier.
+        step_idx: Zero-based step index within ``job_id``.
+        run_script: Shell/PowerShell script text from ``step['run']``.
+
+    Returns:
+        List of zero-patch policy error messages (empty if compliant).
+    """
+    match = FORBIDDEN_STEP_RUN_RE.search(run_script)
+    if match is None:
+        return []
+    err = ValkeyScriptError(
+        ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION,
+        f"Step {step_idx} in job '{job_id}' contains forbidden patch token {match.group(0)!r}.",
+    )
+    return [err.message]
+
+
 def _validate_jobs(jobs: object) -> list[str]:
     """Validate the top-level ``jobs`` section of a GitHub Actions workflow.
 
@@ -275,12 +305,15 @@ def _validate_jobs(jobs: object) -> list[str]:
                     if not isinstance(step, Mapping):
                         errors.append(f"Step {idx} in job '{raw_id}' must be a mapping.")
                         continue
+                    run_val = step.get("run")
                     has_uses = isinstance(step.get("uses"), str) and bool(str(step["uses"]).strip())
-                    has_run = isinstance(step.get("run"), str) and bool(str(step["run"]).strip())
+                    has_run = isinstance(run_val, str) and bool(run_val.strip())
                     if not (has_uses or has_run):
                         errors.append(
                             f"Step {idx} in job '{raw_id}' must define a non-empty 'uses' or 'run'."
                         )
+                    elif isinstance(run_val, str):
+                        errors.extend(_validate_step_zero_patch(raw_id, idx, run_val))
 
     return errors
 
@@ -332,13 +365,21 @@ def validate_workflow_file(file_path: str) -> list[str]:
         List of validation error messages (empty when the file is valid).
     """
     if not os.path.isfile(file_path):
-        return [f"Workflow file not found: {file_path}"]
+        err = ValkeyScriptError(
+            ValkeyScriptErrorCode.WORKFLOW_INVALID,
+            f"Workflow file not found: {file_path}",
+        )
+        return [err.message]
 
     try:
         with open(file_path, encoding="utf-8") as handle:
             parsed: object = yaml.safe_load(handle)
     except (OSError, yaml.YAMLError) as exc:
-        return [f"Failed to parse YAML in {file_path}: {exc}"]
+        err = ValkeyScriptError(
+            ValkeyScriptErrorCode.WORKFLOW_INVALID,
+            f"Failed to parse YAML in {file_path}: {exc}",
+        )
+        return [err.message]
 
     return validate_workflow_data(parsed)
 
@@ -381,7 +422,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     targets = args if args else discover_workflow_files()
     if not targets:
         print("No GitHub Actions workflow files found to validate.", file=sys.stderr)
-        return 1
+        return int(ValkeyScriptErrorCode.CLI_USAGE)
 
     failed = False
     for path in targets:
@@ -390,7 +431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[ERROR] {path}: {err}", file=sys.stderr)
             failed = True
 
-    return 1 if failed else 0
+    return int(ValkeyScriptErrorCode.CLI_USAGE) if failed else int(ValkeyScriptErrorCode.OK)
 
 
 if __name__ == "__main__":

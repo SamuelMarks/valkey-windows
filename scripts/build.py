@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build entry point for MSVC (Windows native) or Wine (POSIX cross-compilation)."""
+"""Out-of-tree CMake build entry point for MSVC (Windows) or Wine (POSIX)."""
 
 from __future__ import annotations
 
@@ -24,16 +24,21 @@ def ensure_repo_root_on_path(path_list: list[str] | None = None) -> str:
 
 
 def main() -> int:
-    """Execute the configured CMake build.
+    """Execute the configured out-of-tree CMake build.
 
     Returns:
         Process exit status code.
     """
     ensure_repo_root_on_path()
     from scripts import precommit_matrix
+    from scripts.errors import ValkeyScriptError
 
     toolchain = sys.argv[1] if len(sys.argv) > 1 else None
-    return precommit_matrix.run_build(toolchain)
+    try:
+        return precommit_matrix.run_build(toolchain)
+    except ValkeyScriptError as exc:
+        print(f"[{exc.code.name}] {exc.message}", file=sys.stderr)
+        return int(exc.code)
 
 
 if __name__ == "__main__":

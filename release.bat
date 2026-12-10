@@ -2,7 +2,10 @@
 setlocal enabledelayedexpansion
 
 :: ============================================================================
-:: release.bat - Automated Native MSVC Build, Packaging, Test & Release Script
+:: release.bat - Automated Out-of-Tree Native MSVC Build, Package & Release
+::
+:: Builds upstream Valkey out-of-tree via CMake FetchContent and cdd-c-transform
+:: without modifying the pristine upstream Valkey checkout.
 ::
 :: Usage:
 ::   release.bat <tag_or_branch> [--local-only] [--hash <git_hash>]
@@ -62,7 +65,7 @@ if exist valkey (
 
 git clone --branch !CLONE_REF! https://github.com/valkey-io/valkey.git valkey
 if errorlevel 1 (
-    echo Failed to clone Valkey at !CLONE_REF!. Trying to fetch if it's not a branch...
+    echo Failed to clone Valkey at !CLONE_REF!. Trying full fetch and checkout...
     git clone https://github.com/valkey-io/valkey.git valkey
     cd valkey
     git checkout !CLONE_REF!
@@ -74,125 +77,43 @@ if errorlevel 1 (
 )
 
 echo ==============================================
-echo 1. Configuring and Building with MSVC
+echo 1. Configuring and Building Out-of-Tree with MSVC
 echo ==============================================
 
-if exist ..\auto-win-msvc\CMakeLists.txt (
-    echo Using sibling ..\auto-win-msvc checkout...
-) else if exist auto-win-msvc\.git (
-    echo Updating auto-win-msvc to latest master...
-    git -C auto-win-msvc checkout master
-    git -C auto-win-msvc pull --ff-only origin master
-) else (
-    git clone --branch master https://github.com/SamuelMarks/auto-win-msvc.git auto-win-msvc
-)
-
-cd valkey
-
-echo Applying patch...
-git apply --ignore-whitespace ..\patches\0001-Windows-native-builds.patch
-if errorlevel 1 (
-    echo Failed to apply patch
-    exit /b 1
-)
+if not exist "%BUILD_DIR%" mkdir "%BUILD_DIR%"
 
 echo Downloading WinSW for Windows Service support...
-powershell -Command "Invoke-WebRequest -Uri 'https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe' -OutFile 'valkey-service.exe'"
-copy /y "..\packaging\valkey-service.xml" "valkey-service.xml"
-copy /y COPYING COPYING.txt
+powershell -Command "Invoke-WebRequest -Uri 'https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe' -OutFile '%BUILD_DIR%\valkey-service.exe'"
 
-echo Running CMake...
-cmake -S . -B %BUILD_DIR%
+echo Configuring out-of-tree CMake...
+cmake -S . -B %BUILD_DIR% -DBUILD_TESTING=ON
 if errorlevel 1 (
     echo CMake configuration failed
     exit /b 1
 )
 
 echo Building Valkey...
-cmake --build %BUILD_DIR% --config Release
+cmake --build %BUILD_DIR% --config Release -j4
 if errorlevel 1 (
     echo Build failed
     exit /b 1
 )
 
+echo ==============================================
+echo 2. Running CTest & Upstream Immutability Verification
+echo ==============================================
+ctest --test-dir %BUILD_DIR% -C Release --output-on-failure
+if errorlevel 1 (
+    echo CTest suite failed!
+    exit /b 1
+)
+
 echo Packaging with CPack...
-cd %BUILD_DIR%
-cpack -C Release
+cpack --config %BUILD_DIR%\CPackConfig.cmake -C Release -B %BUILD_DIR%
 if errorlevel 1 (
     echo Packaging failed
     exit /b 1
 )
-
-cd ..\..
-
-echo ==============================================
-echo 2. E2E Testing
-echo ==============================================
-set SERVER_EXE=valkey\%BUILD_DIR%\bin\Release\valkey-server.exe
-set CLI_EXE=valkey\%BUILD_DIR%\bin\Release\valkey-cli.exe
-
-if not exist "%SERVER_EXE%" (
-    echo Server executable not found!
-    exit /b 1
-)
-if not exist "%CLI_EXE%" (
-    echo CLI executable not found!
-    exit /b 1
-)
-
-echo Starting Valkey Server...
-start "Valkey Server" "%SERVER_EXE%"
-:: Wait for server to start
-timeout /t 3 /nobreak > nul
-
-echo Running tests...
-"%CLI_EXE%" PING > test_output.txt
-findstr "PONG" test_output.txt > nul
-if errorlevel 1 (
-    echo PING failed!
-    type test_output.txt
-    taskkill /f /im valkey-server.exe
-    exit /b 1
-)
-
-"%CLI_EXE%" SET mykey "Hello Windows" > test_output.txt
-findstr "OK" test_output.txt > nul
-if errorlevel 1 (
-    echo SET failed!
-    type test_output.txt
-    taskkill /f /im valkey-server.exe
-    exit /b 1
-)
-
-"%CLI_EXE%" GET mykey > test_output.txt
-findstr "Hello Windows" test_output.txt > nul
-if errorlevel 1 (
-    echo GET failed!
-    type test_output.txt
-    taskkill /f /im valkey-server.exe
-    exit /b 1
-)
-
-"%CLI_EXE%" KEYS * > test_output.txt
-findstr "mykey" test_output.txt > nul
-if errorlevel 1 (
-    echo KEYS * failed
-    type test_output.txt
-    taskkill /f /im valkey-server.exe
-    exit /b 1
-)
-
-"%CLI_EXE%" FLUSHDB > test_output.txt
-findstr "OK" test_output.txt > nul
-if errorlevel 1 (
-    echo FLUSHDB failed!
-    type test_output.txt
-    taskkill /f /im valkey-server.exe
-    exit /b 1
-)
-
-echo Tests passed!
-taskkill /f /im valkey-server.exe
 
 if "!LOCAL_ONLY!"=="1" (
     echo.
@@ -221,7 +142,7 @@ echo ==============================================
 echo 4. Creating GitHub Release
 echo ==============================================
 echo Uploading artifacts...
-gh release create %TAG_NAME% valkey\%BUILD_DIR%\Valkey-*.msi valkey\%BUILD_DIR%\Valkey-*.exe valkey\%BUILD_DIR%\Valkey-*.zip valkey\%BUILD_DIR%\bin\Release\*.exe --title "Valkey %VALKEY_REF% for Windows" --notes "Windows builds for Valkey %VALKEY_REF%"
+gh release create %TAG_NAME% %BUILD_DIR%\Valkey-*.msi %BUILD_DIR%\Valkey-*.exe %BUILD_DIR%\Valkey-*.zip %BUILD_DIR%\bin\Release\*.exe --title "Valkey %VALKEY_REF% for Windows" --notes "Out-of-tree native Windows builds for Valkey %VALKEY_REF%"
 if errorlevel 1 (
     echo Failed to create GitHub release!
     exit /b 1

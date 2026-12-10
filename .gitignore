@@ -1,9 +1,9 @@
 # Fetched Repositories
-auto-win-msvc/
 valkey/
 
 # Build and Output Directories
 build*/
+build_*/
 *.msi
 *.zip
 
