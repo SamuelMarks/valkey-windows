@@ -54,17 +54,19 @@ if(NOT BUILD_LUA STREQUAL "no")
 endif()
 list(REMOVE_DUPLICATES _VALKEY_ALL_C_SRCS)
 
-auto_win_msvc_transform_sources(
-    SOURCES ${_VALKEY_ALL_C_SRCS}
-    SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
-    INCLUDE_DIRS
-        "${VALKEY_SOURCE_DIR}/src"
-        "${VALKEY_SOURCE_DIR}/src/modules/lua"
-        "${VALKEY_SOURCE_DIR}/src/trace"
-    TRANSFORM_HEADERS
-    OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
-    OUTPUT_VAR _VALKEY_ALL_GEN_SRCS
-)
+if(WIN32 OR MSVC)
+    auto_win_msvc_transform_sources(
+        SOURCES ${_VALKEY_ALL_C_SRCS}
+        SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
+        INCLUDE_DIRS
+            "${VALKEY_SOURCE_DIR}/src"
+            "${VALKEY_SOURCE_DIR}/src/modules/lua"
+            "${VALKEY_SOURCE_DIR}/src/trace"
+        TRANSFORM_HEADERS
+        OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
+        OUTPUT_VAR _VALKEY_ALL_GEN_SRCS
+    )
+endif()
 
 # Ensure out-of-tree generated release.h wins over any ignored src/release.h
 file(MAKE_DIRECTORY "${VALKEY_TRANSFORM_DIR}/src")
@@ -78,6 +80,11 @@ valkey_map_transformed_sources("${VALKEY_SERVER_SRCS}" VALKEY_SERVER_GEN_SRCS)
 valkey_map_transformed_sources("${VALKEY_CLI_SRCS}" VALKEY_CLI_GEN_SRCS)
 valkey_map_transformed_sources("${VALKEY_BENCHMARK_SRCS}" VALKEY_BENCHMARK_GEN_SRCS)
 
+# valkey_configure_common_target: Apply shared C11 standard, out-of-tree include
+# paths, auto-win-msvc platform linkage, and 8 MB MSVC stack options to a target.
+#
+# Args:
+#   TARGET_NAME: Name of the CMake executable or library target to configure.
 function(valkey_configure_common_target TARGET_NAME)
     target_compile_features(${TARGET_NAME} PRIVATE c_std_11)
     target_include_directories(${TARGET_NAME} PRIVATE
@@ -113,7 +120,6 @@ if(NOT BUILD_LUA STREQUAL "no")
             "${VALKEY_SOURCE_DIR}/src"
         )
         target_compile_definitions(valkeylua PUBLIC STATIC_LUA=1)
-        target_compile_definitions(valkeylua PRIVATE sha1hex=valkey_lua_weak_sha1hex)
     else()
         add_library(valkeylua SHARED ${VALKEY_LUA_ENGINE_GEN_SRCS})
         target_link_libraries(valkeylua PRIVATE lualib fpconv)
@@ -151,13 +157,15 @@ if(NOT BUILD_LUA STREQUAL "no")
     target_compile_definitions(valkey-server PRIVATE LUA_ENABLED)
     if(BUILD_LUA STREQUAL "static")
         target_compile_definitions(valkey-server PRIVATE STATIC_LUA=1)
-        target_link_libraries(valkey-server PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,valkeylua>)
         if(MSVC)
+            target_link_libraries(valkey-server PRIVATE valkeylua)
             target_link_options(valkey-server PRIVATE
-                /FORCE:MULTIPLE
+                "/WHOLEARCHIVE:$<TARGET_LINKER_FILE:valkeylua>"
                 /EXPORT:ValkeyModule_OnLoad_lua
                 /EXPORT:ValkeyModule_OnUnload_lua
             )
+        else()
+            target_link_libraries(valkey-server PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,valkeylua>)
         endif()
     else()
         target_compile_definitions(valkey-server PRIVATE STATIC_LUA=0)

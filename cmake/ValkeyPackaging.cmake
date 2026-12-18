@@ -12,6 +12,12 @@ set(VALKEY_EXE_PERMISSIONS
     WORLD_EXECUTE WORLD_READ
 )
 
+# valkey_add_binary_alias: Register a post-build copy (Windows) or symlink (Unix)
+# and corresponding install rule for a companion Valkey/Redis executable alias.
+#
+# Args:
+#   SOURCE_TARGET: Primary executable target (e.g. valkey-server, valkey-cli).
+#   ALIAS_NAME:    Companion executable stem name without .exe suffix.
 function(valkey_add_binary_alias SOURCE_TARGET ALIAS_NAME)
     if(WIN32)
         add_custom_command(

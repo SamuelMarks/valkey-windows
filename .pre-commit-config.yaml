@@ -31,10 +31,10 @@ repos:
         files: '^auto-win-msvc/'
 
       - id: forbid-git-apply-and-patch-command
-        name: Forbid git apply and PATCH_COMMAND in build/CI files
+        name: Forbid git apply, PATCH_COMMAND, and CMake string/file replace in build/CI files
         language: pygrep
-        entry: '(git\s+apply|PATCH_COMMAND)'
-        exclude: '^(\.pre-commit-config\.yaml|README\.md|scripts/.*\.py|tests/test_precommit_hooks\.py)$'
+        entry: '(?i)(\bgit\s+apply\b|\bPATCH_COMMAND\b|\bstring\s*\(\s*(REGEX\s+)?REPLACE\b|\bfile\s*\(\s*READ\b)'
+        exclude: '^(\.pre-commit-config\.yaml|README\.md|CDD_C_TODO_PLAN\.md|scripts/.*\.py|tests/test_precommit_hooks\.py)$'
 
       - id: forbid-c-headers-and-sources
         name: Forbid new .c and .h files in valkey-windows

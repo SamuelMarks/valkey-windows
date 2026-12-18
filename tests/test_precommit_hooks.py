@@ -82,6 +82,20 @@ class TestEnforceGitattributes(unittest.TestCase):
             self.assertEqual(len(errs), 1)
             self.assertIn("PATCH_COMMAND", errs[0].message)
 
+            bad_replace_cmake = os.path.join(tmpdir, "BadReplace.cmake")
+            with open(bad_replace_cmake, "w", encoding="utf-8") as handle:
+                handle.write('string(REGEX REPLACE "a" "b" out "${in}")\n')
+            rep_errs = enforce_gitattributes.check_zero_patch_file(bad_replace_cmake)
+            self.assertEqual(len(rep_errs), 1)
+            self.assertIn("string(REGEX REPLACE", rep_errs[0].message)
+
+            bad_read_cmake = os.path.join(tmpdir, "BadRead.cmake")
+            with open(bad_read_cmake, "w", encoding="utf-8") as handle:
+                handle.write('file(READ "${SRC}/foo.c" _raw)\n')
+            read_errs = enforce_gitattributes.check_zero_patch_file(bad_read_cmake)
+            self.assertEqual(len(read_errs), 1)
+            self.assertIn("file(READ", read_errs[0].message)
+
             clean_cmake = os.path.join(tmpdir, "Clean.cmake")
             with open(clean_cmake, "w", encoding="utf-8") as handle:
                 handle.write('message(STATUS "clean out-of-tree")\n')
@@ -815,7 +829,7 @@ class TestPackagingAndArchitecture(unittest.TestCase):
         self.assertNotIn("auto-win-msvc", release_bat)
 
     def test_out_of_tree_modern_cmake_and_targets(self) -> None:
-        """Verify target-scoped modern CMake, certified ``auto-win-msvc`` SHA, and stack size."""
+        """Verify target-scoped modern CMake, unpinned ``auto-win-msvc`` master, and docblocks."""
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         cmake_files = [
             os.path.join(repo_root, "CMakeLists.txt"),
@@ -828,6 +842,29 @@ class TestPackagingAndArchitecture(unittest.TestCase):
                 content = handle.read()
             combined_cmake += content + "\n"
 
+            self.assertTrue(
+                content.lstrip().startswith("#"),
+                f"Missing file-level header comment in {full_path}",
+            )
+            for fn_match in re.finditer(
+                r"(?:^|\n)function\s*\(\s*([A-Za-z0-9_]+)\s*([^)]*)\)",
+                content,
+            ):
+                fn_name = fn_match.group(1)
+                fn_args = [a for a in fn_match.group(2).split() if a]
+                prefix = content[max(0, fn_match.start() - 500) : fn_match.start()]
+                self.assertIn(
+                    f"# {fn_name}:",
+                    prefix,
+                    f"Missing function docblock before '{fn_name}' in {full_path}",
+                )
+                for arg_name in fn_args:
+                    self.assertIn(
+                        f"{arg_name}:",
+                        prefix,
+                        f"Missing argument '{arg_name}' in docblock for '{fn_name}'",
+                    )
+
             self.assertIsNone(
                 self.FORBIDDEN_GLOBALS_PATTERN.search(content),
                 f"Forbidden global CMake command in {full_path}",
@@ -838,6 +875,14 @@ class TestPackagingAndArchitecture(unittest.TestCase):
             )
             self.assertNotIn("PATCH_COMMAND", content)
             self.assertNotIn("git apply", content)
+            self.assertIsNone(
+                re.search(r"\bstring\s*\(\s*(?:REGEX\s+)?REPLACE\b", content, re.IGNORECASE),
+                f"Forbidden CMake string(REPLACE) in {full_path}",
+            )
+            self.assertIsNone(
+                re.search(r"\bfile\s*\(\s*READ\b", content, re.IGNORECASE),
+                f"Forbidden CMake file(READ) in {full_path}",
+            )
             for match in self.TARGET_CMD_PATTERN.finditer(content):
                 self.assertRegex(
                     match.group(2),
@@ -845,10 +890,22 @@ class TestPackagingAndArchitecture(unittest.TestCase):
                     f"Missing visibility keyword in {full_path}: {match.group(0)}",
                 )
 
-        self.assertIn("7c663269c7d511fc4a0f3e33bd6a20d6fde66a55", combined_cmake)
+        self.assertRegex(combined_cmake, r"GIT_TAG\s+master\b")
+        self.assertIsNone(
+            re.search(r"GIT_TAG\s+[0-9a-f]{40}\b", combined_cmake),
+            "auto-win-msvc must track unpinned master rather than a pinned commit SHA",
+        )
         self.assertIn("FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC", combined_cmake)
         self.assertIn("AutoWinMsvcTransform.cmake", combined_cmake)
         self.assertIn("auto_win_msvc_transform_sources(", combined_cmake)
+        self.assertIn("/FIauto-win-msvc-configure.h", combined_cmake)
+        self.assertNotIn("msvc_compat.h", combined_cmake)
+        self.assertNotIn("posix_stubs", combined_cmake)
+        self.assertIn('EXISTS "${VALKEY_SOURCE_DIR}/src/dict.c"', combined_cmake)
+        self.assertIn('"${_LIBVALKEY_DIR}/src/dict.c"', combined_cmake)
+        self.assertNotIn('"${_LUA_SRC_DIR}/lua.c"', combined_cmake)
+        self.assertNotIn("/FORCE:MULTIPLE", combined_cmake)
+        self.assertNotIn("valkey_lua_weak_sha1hex", combined_cmake)
         self.assertIn("/STACK:8388608", combined_cmake)
         self.assertIn("valkey-server", combined_cmake)
         self.assertIn("valkey-cli", combined_cmake)
@@ -895,7 +952,7 @@ class TestPackagingAndArchitecture(unittest.TestCase):
             )
 
     def test_ci_workflow_invariants(self) -> None:
-        """Verify CI workflow schema, certified ``auto-win-msvc`` SHA, and zero-patch steps."""
+        """Verify CI workflow schema, unpinned ``auto-win-msvc`` master, and zero-patch steps."""
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         wf_path = os.path.join(repo_root, ".github", "workflows", "release.yml")
         self.assertEqual(validate_workflows.validate_workflow_file(wf_path), [])
@@ -904,7 +961,14 @@ class TestPackagingAndArchitecture(unittest.TestCase):
             wf = handle.read()
 
         self.assertIn("repository: SamuelMarks/auto-win-msvc", wf)
-        self.assertIn("7c663269c7d511fc4a0f3e33bd6a20d6fde66a55", wf)
+        self.assertRegex(
+            wf,
+            r"repository:\s*SamuelMarks/auto-win-msvc\s+ref:\s*master\b",
+        )
+        self.assertIsNone(
+            re.search(r"ref:\s*[0-9a-f]{40}\b", wf),
+            "CI workflow must checkout auto-win-msvc at unpinned master",
+        )
         self.assertIn("wixtoolset", wf)
         self.assertIn("makensis", wf)
         self.assertIn("ctest --test-dir build_msvc2026", wf)

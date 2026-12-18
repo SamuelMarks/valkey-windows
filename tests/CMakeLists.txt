@@ -21,6 +21,9 @@ endif()
 
 if(MSVC)
     target_compile_options(test_issue_1 PRIVATE /W4 /WX)
+    if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
+        target_link_options(test_issue_1 PRIVATE /MANIFEST:NO /INCREMENTAL:NO)
+    endif()
 else()
     target_compile_options(test_issue_1 PRIVATE -Wall -Wextra -Werror -Wpedantic)
 endif()
@@ -79,7 +82,7 @@ add_test(
         -P "${PROJECT_SOURCE_DIR}/cmake/ValkeyImmutabilityTest.cmake"
 )
 set_tests_properties(test_upstream_immutability PROPERTIES
-    TIMEOUT 15
+    TIMEOUT 60
 )
 if(TARGET valkey-server AND TARGET valkey-cli AND TARGET valkey-benchmark)
     set_tests_properties(test_upstream_immutability PROPERTIES

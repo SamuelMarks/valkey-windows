@@ -22,7 +22,10 @@ if __package__ in (None, ""):  # pragma: no cover
 
 from scripts.errors import ValkeyScriptError, ValkeyScriptErrorCode
 
-FORBIDDEN_STEP_RUN_RE = re.compile(r"(?:\bgit\s+apply\b|\bPATCH_COMMAND\b|\.patch\b|\.diff\b)")
+FORBIDDEN_STEP_RUN_RE = re.compile(
+    r"(?:\bgit\s+apply\b|\bPATCH_COMMAND\b|\.patch\b|\.diff\b|\bstring\s*\(\s*(?:REGEX\s+)?REPLACE\b)",
+    re.IGNORECASE,
+)
 
 KNOWN_EVENTS: frozenset[str] = frozenset(
     {

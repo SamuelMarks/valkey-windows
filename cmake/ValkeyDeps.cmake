@@ -9,21 +9,25 @@
 #   - lualib / lua   (deps/lua/src/*.c)
 #   - valkey         (deps/libvalkey/src/*.c -> valkey::valkey & libvalkey)
 #   - ffc            (deps/fast_float or deps/fast_float_c_interface fallback)
-#   - lz4            (deps/lz4/*.c when present in newer Valkey releases)
+#   - lz4            (deps/lz4/*.c when present in Valkey 9.2+)
 # =============================================================================
 
 include(CheckFunctionExists)
 
 # 1. fpconv
 set(_FPCONV_SRCS "${VALKEY_SOURCE_DIR}/deps/fpconv/fpconv_dtoa.c")
-auto_win_msvc_transform_sources(
-    SOURCES ${_FPCONV_SRCS}
-    SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
-    INCLUDE_DIRS "${VALKEY_SOURCE_DIR}/deps/fpconv"
-    TRANSFORM_HEADERS
-    OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
-    OUTPUT_VAR _FPCONV_GEN_SRCS
-)
+if(WIN32 OR MSVC)
+    auto_win_msvc_transform_sources(
+        SOURCES ${_FPCONV_SRCS}
+        SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
+        INCLUDE_DIRS "${VALKEY_SOURCE_DIR}/deps/fpconv"
+        TRANSFORM_HEADERS
+        OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
+        OUTPUT_VAR _FPCONV_GEN_SRCS
+    )
+else()
+    set(_FPCONV_GEN_SRCS ${_FPCONV_SRCS})
+endif()
 add_library(fpconv STATIC ${_FPCONV_GEN_SRCS})
 target_compile_features(fpconv PRIVATE c_std_99)
 target_include_directories(fpconv PUBLIC
@@ -37,14 +41,18 @@ set_target_properties(fpconv PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # 2. hdr_histogram
 set(_HDR_SRCS "${VALKEY_SOURCE_DIR}/deps/hdr_histogram/hdr_histogram.c")
-auto_win_msvc_transform_sources(
-    SOURCES ${_HDR_SRCS}
-    SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
-    INCLUDE_DIRS "${VALKEY_SOURCE_DIR}/deps/hdr_histogram"
-    TRANSFORM_HEADERS
-    OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
-    OUTPUT_VAR _HDR_GEN_SRCS
-)
+if(WIN32 OR MSVC)
+    auto_win_msvc_transform_sources(
+        SOURCES ${_HDR_SRCS}
+        SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
+        INCLUDE_DIRS "${VALKEY_SOURCE_DIR}/deps/hdr_histogram"
+        TRANSFORM_HEADERS
+        OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
+        OUTPUT_VAR _HDR_GEN_SRCS
+    )
+else()
+    set(_HDR_GEN_SRCS ${_HDR_SRCS})
+endif()
 add_library(hdr_histogram STATIC ${_HDR_GEN_SRCS})
 target_compile_features(hdr_histogram PRIVATE c_std_99)
 target_include_directories(hdr_histogram PUBLIC
@@ -60,14 +68,18 @@ target_link_libraries(hdr_histogram PRIVATE valkey_platform_compat)
 
 # 3. linenoise
 set(_LINENOISE_SRCS "${VALKEY_SOURCE_DIR}/deps/linenoise/linenoise.c")
-auto_win_msvc_transform_sources(
-    SOURCES ${_LINENOISE_SRCS}
-    SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
-    INCLUDE_DIRS "${VALKEY_SOURCE_DIR}/deps/linenoise"
-    TRANSFORM_HEADERS
-    OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
-    OUTPUT_VAR _LINENOISE_GEN_SRCS
-)
+if(WIN32 OR MSVC)
+    auto_win_msvc_transform_sources(
+        SOURCES ${_LINENOISE_SRCS}
+        SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
+        INCLUDE_DIRS "${VALKEY_SOURCE_DIR}/deps/linenoise"
+        TRANSFORM_HEADERS
+        OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
+        OUTPUT_VAR _LINENOISE_GEN_SRCS
+    )
+else()
+    set(_LINENOISE_GEN_SRCS ${_LINENOISE_SRCS})
+endif()
 add_library(linenoise STATIC ${_LINENOISE_GEN_SRCS})
 target_compile_features(linenoise PRIVATE c_std_11)
 target_include_directories(linenoise PUBLIC
@@ -102,7 +114,9 @@ set(_LUA_SRCS
     "${_LUA_SRC_DIR}/ltable.c"
     "${_LUA_SRC_DIR}/lstate.c"
     "${_LUA_SRC_DIR}/lua_bit.c"
-    "${_LUA_SRC_DIR}/lua.c"
+    # Note: lua.c is the standalone Lua CLI entry point (strong int main) and is
+    # omitted from liblua.a in deps/lua/src/Makefile; excluding it prevents
+    # PE/COFF link.exe from extracting lua.c.obj over server.c's weak main.
     "${_LUA_SRC_DIR}/loadlib.c"
     "${_LUA_SRC_DIR}/lcode.c"
     "${_LUA_SRC_DIR}/lapi.c"
@@ -116,14 +130,18 @@ set(_LUA_SRCS
     "${_LUA_SRC_DIR}/llex.c"
     "${_LUA_SRC_DIR}/liolib.c"
 )
-auto_win_msvc_transform_sources(
-    SOURCES ${_LUA_SRCS}
-    SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
-    INCLUDE_DIRS "${_LUA_SRC_DIR}"
-    TRANSFORM_HEADERS
-    OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
-    OUTPUT_VAR _LUA_GEN_SRCS
-)
+if(WIN32 OR MSVC)
+    auto_win_msvc_transform_sources(
+        SOURCES ${_LUA_SRCS}
+        SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
+        INCLUDE_DIRS "${_LUA_SRC_DIR}"
+        TRANSFORM_HEADERS
+        OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
+        OUTPUT_VAR _LUA_GEN_SRCS
+    )
+else()
+    set(_LUA_GEN_SRCS ${_LUA_SRCS})
+endif()
 add_library(lualib STATIC ${_LUA_GEN_SRCS})
 add_library(lua ALIAS lualib)
 target_compile_features(lualib PRIVATE c_std_11)
@@ -142,7 +160,12 @@ if(NOT WIN32 AND NOT MSVC)
 endif()
 
 # 5. libvalkey (valkey / valkey::valkey / libvalkey alias)
-# Preserves .connect/.read/.write/.close struct member initializers cleanly
+# In Valkey <= 9.1.x, src/dict.c exists and upstream sets DICT_INCLUDE_DIR=src
+# so libvalkey shares src/dict.{c,h} and src/sds.{c,h}.
+# In Valkey >= 9.2.x, src/dict.c was removed in favor of header-only wrappers
+# over src/hashtable.c (whose dictType = hashtableType is incompatible with
+# libvalkey's callbackDict), so upstream omits DICT_INCLUDE_DIR and compiles
+# deps/libvalkey/src/dict.c against deps/libvalkey/src/dict.h.
 set(_LIBVALKEY_DIR "${VALKEY_SOURCE_DIR}/deps/libvalkey")
 set(_LIBVALKEY_SRCS
     "${_LIBVALKEY_DIR}/src/adlist.c"
@@ -158,17 +181,40 @@ set(_LIBVALKEY_SRCS
     "${_LIBVALKEY_DIR}/src/valkey.c"
     "${_LIBVALKEY_DIR}/src/vkutil.c"
 )
-auto_win_msvc_transform_sources(
-    SOURCES ${_LIBVALKEY_SRCS}
-    SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
-    INCLUDE_DIRS
+if(EXISTS "${VALKEY_SOURCE_DIR}/src/dict.c")
+    set(_LIBVALKEY_TRANSFORM_INCLUDES
+        "${_LIBVALKEY_DIR}/include"
+        "${_LIBVALKEY_DIR}/include/valkey"
+        "${VALKEY_SOURCE_DIR}/src"
+        "${_LIBVALKEY_DIR}/src"
+    )
+else()
+    list(APPEND _LIBVALKEY_SRCS "${_LIBVALKEY_DIR}/src/dict.c")
+    set(_LIBVALKEY_TRANSFORM_INCLUDES
         "${_LIBVALKEY_DIR}/include"
         "${_LIBVALKEY_DIR}/include/valkey"
         "${_LIBVALKEY_DIR}/src"
-    TRANSFORM_HEADERS
-    OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
-    OUTPUT_VAR _LIBVALKEY_GEN_SRCS
+        "${VALKEY_SOURCE_DIR}/src"
+    )
+endif()
+set(_LIBVALKEY_PRIVATE_INCLUDES
+    "${VALKEY_TRANSFORM_DIR}/src"
+    "${VALKEY_SOURCE_DIR}/src"
+    "${VALKEY_TRANSFORM_DIR}/deps/libvalkey/src"
+    "${_LIBVALKEY_DIR}/src"
 )
+if(WIN32 OR MSVC)
+    auto_win_msvc_transform_sources(
+        SOURCES ${_LIBVALKEY_SRCS}
+        SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
+        INCLUDE_DIRS ${_LIBVALKEY_TRANSFORM_INCLUDES}
+        TRANSFORM_HEADERS
+        OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
+        OUTPUT_VAR _LIBVALKEY_GEN_SRCS
+    )
+else()
+    set(_LIBVALKEY_GEN_SRCS ${_LIBVALKEY_SRCS})
+endif()
 add_library(valkey STATIC ${_LIBVALKEY_GEN_SRCS})
 add_library(valkey::valkey ALIAS valkey)
 add_library(libvalkey ALIAS valkey)
@@ -180,10 +226,7 @@ target_include_directories(valkey
         "${_LIBVALKEY_DIR}/include"
         "${_LIBVALKEY_DIR}/include/valkey"
     PRIVATE
-        "${VALKEY_TRANSFORM_DIR}/deps/libvalkey/src"
-        "${_LIBVALKEY_DIR}/src"
-        "${VALKEY_TRANSFORM_DIR}/src"
-        "${VALKEY_SOURCE_DIR}/src"
+        ${_LIBVALKEY_PRIVATE_INCLUDES}
         "${auto_win_msvc_SOURCE_DIR}/include"
 )
 target_compile_definitions(valkey PRIVATE VALKEY_USE_THREADS)
@@ -205,17 +248,17 @@ else()
     target_link_libraries(valkey PUBLIC Threads::Threads)
 endif()
 
-# 6. fast_float (C single-header ffc in 9.1+, C++ bridge if deps/fast_float_c_interface, or strtod fallback)
+# 6. fast_float (C single-header ffc in 9.1+, C++ bridge if deps/fast_float_c_interface)
 if(EXISTS "${VALKEY_SOURCE_DIR}/deps/fast_float/ffc.h")
-    file(WRITE "${VALKEY_GENERATED_DIR}/ffc_dummy.c" "typedef int valkey_ffc_hdr_probe_t;\n")
-    auto_win_msvc_transform_sources(
-        SOURCES "${VALKEY_GENERATED_DIR}/ffc_dummy.c"
-        SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
-        INCLUDE_DIRS "${VALKEY_SOURCE_DIR}/deps/fast_float"
-        TRANSFORM_HEADERS
-        OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
-        OUTPUT_VAR _FFC_DUMMY_OUT
-    )
+    if(WIN32 OR MSVC)
+        auto_win_msvc_transform_sources(
+            SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
+            INCLUDE_DIRS "${VALKEY_SOURCE_DIR}/deps/fast_float"
+            TRANSFORM_HEADERS
+            OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
+            OUTPUT_VAR _FFC_HDR_OUT
+        )
+    endif()
     add_library(ffc INTERFACE)
     target_include_directories(ffc INTERFACE
         "${VALKEY_TRANSFORM_DIR}/deps/fast_float"
@@ -227,42 +270,7 @@ elseif(EXISTS "${VALKEY_SOURCE_DIR}/deps/fast_float_c_interface/fast_float_strto
     target_compile_features(ffc PRIVATE cxx_std_17)
     target_include_directories(ffc PUBLIC "${VALKEY_SOURCE_DIR}/deps/fast_float_c_interface")
 else()
-    file(WRITE "${VALKEY_GENERATED_DIR}/ffc.h" [[
-#ifndef FFC_FALLBACK_H
-#define FFC_FALLBACK_H
-#include <errno.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-typedef uint32_t ffc_outcome;
-enum { FFC_OUTCOME_OK = 0, FFC_OUTCOME_INVALID_INPUT = 1, FFC_OUTCOME_OUT_OF_RANGE = 2 };
-typedef struct ffc_result { const char *ptr; ffc_outcome outcome; } ffc_result;
-typedef uint64_t ffc_format;
-enum { FFC_PRESET_GENERAL = 5, FFC_FORMAT_FLAG_ALLOW_LEADING_PLUS = 128 };
-typedef struct ffc_parse_options { ffc_format format; char decimal_point; } ffc_parse_options;
-static inline ffc_result ffc_from_chars_double_options(
-    const char *start, const char *end, double *out, ffc_parse_options opts) {
-    char stack_buf[512];
-    size_t len = (size_t)(end - start);
-    char *buf = (len < sizeof(stack_buf)) ? stack_buf : (char *)malloc(len + 1);
-    char *ep = NULL;
-    ffc_result res;
-    (void)opts;
-    if (!buf) { res.ptr = start; res.outcome = FFC_OUTCOME_INVALID_INPUT; return res; }
-    memcpy(buf, start, len);
-    buf[len] = '\0';
-    errno = 0;
-    *out = strtod(buf, &ep);
-    res.ptr = start + (ep - buf);
-    res.outcome = (ep == buf) ? FFC_OUTCOME_INVALID_INPUT : ((errno == ERANGE) ? FFC_OUTCOME_OUT_OF_RANGE : FFC_OUTCOME_OK);
-    if (buf != stack_buf) free(buf);
-    return res;
-}
-#endif
-]])
     add_library(ffc INTERFACE)
-    target_include_directories(ffc INTERFACE "${VALKEY_GENERATED_DIR}")
 endif()
 
 # 7. Optional lz4 (present in Valkey 9.2+)
@@ -274,14 +282,18 @@ if(EXISTS "${VALKEY_SOURCE_DIR}/deps/lz4/lz4.c")
         "${_LZ4_DIR}/lz4frame.c"
         "${_LZ4_DIR}/xxhash.c"
     )
-    auto_win_msvc_transform_sources(
-        SOURCES ${_LZ4_SRCS}
-        SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
-        INCLUDE_DIRS "${_LZ4_DIR}"
-        TRANSFORM_HEADERS
-        OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
-        OUTPUT_VAR _LZ4_GEN_SRCS
-    )
+    if(WIN32 OR MSVC)
+        auto_win_msvc_transform_sources(
+            SOURCES ${_LZ4_SRCS}
+            SOURCE_ROOT "${VALKEY_SOURCE_DIR}"
+            INCLUDE_DIRS "${_LZ4_DIR}"
+            TRANSFORM_HEADERS
+            OUTPUT_DIR "${VALKEY_TRANSFORM_DIR}"
+            OUTPUT_VAR _LZ4_GEN_SRCS
+        )
+    else()
+        set(_LZ4_GEN_SRCS ${_LZ4_SRCS})
+    endif()
     add_library(lz4 STATIC ${_LZ4_GEN_SRCS})
     target_compile_features(lz4 PRIVATE c_std_11)
     target_include_directories(lz4 PUBLIC
@@ -289,5 +301,6 @@ if(EXISTS "${VALKEY_SOURCE_DIR}/deps/lz4/lz4.c")
         "${_LZ4_DIR}"
     )
     target_compile_definitions(lz4 PRIVATE XXH_NAMESPACE=VALKEY_LZ4_)
+    target_link_libraries(lz4 PRIVATE valkey_platform_compat)
     set_target_properties(lz4 PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()

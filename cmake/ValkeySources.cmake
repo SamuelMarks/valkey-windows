@@ -44,28 +44,39 @@ set(VALKEY_VERSION_PATCH "3")
 if(EXISTS "${VALKEY_SOURCE_DIR}/src/version.h")
     file(STRINGS "${VALKEY_SOURCE_DIR}/src/version.h" _VALKEY_VER_LINES REGEX "^#define VALKEY_VERSION ")
     foreach(_LINE IN LISTS _VALKEY_VER_LINES)
-        string(REGEX REPLACE "^#define VALKEY_VERSION \"([^\"]+)\".*$" "\\1" _RAW_VER "${_LINE}")
-        string(REPLACE "." ";" _VER_PARTS "${_RAW_VER}")
-        list(LENGTH _VER_PARTS _VER_LEN)
-        if(_VER_LEN GREATER_EQUAL 3)
-            list(GET _VER_PARTS 0 VALKEY_VERSION_MAJOR)
-            list(GET _VER_PARTS 1 VALKEY_VERSION_MINOR)
-            list(GET _VER_PARTS 2 VALKEY_VERSION_PATCH)
+        if("${_LINE}" MATCHES "^#define VALKEY_VERSION \"([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+            set(VALKEY_VERSION_MAJOR "${CMAKE_MATCH_1}")
+            set(VALKEY_VERSION_MINOR "${CMAKE_MATCH_2}")
+            set(VALKEY_VERSION_PATCH "${CMAKE_MATCH_3}")
         endif()
     endforeach()
 endif()
 set(VALKEY_VERSION_STRING "${VALKEY_VERSION_MAJOR}.${VALKEY_VERSION_MINOR}.${VALKEY_VERSION_PATCH}")
 message(STATUS "Detected upstream Valkey version: ${VALKEY_VERSION_STRING}")
 
-# Load upstream SourceFiles.cmake out-of-tree into ${VALKEY_GENERATED_DIR}
-if(EXISTS "${VALKEY_SOURCE_DIR}/cmake/Modules/SourceFiles.cmake")
-    file(READ "${VALKEY_SOURCE_DIR}/cmake/Modules/SourceFiles.cmake" _UPSTREAM_SRCS_CMAKE)
-    string(REPLACE "\${CMAKE_SOURCE_DIR}" "\${VALKEY_SOURCE_DIR}" _UPSTREAM_SRCS_CMAKE "${_UPSTREAM_SRCS_CMAKE}")
-    file(WRITE "${VALKEY_GENERATED_DIR}/ValkeyUpstreamSources.cmake" "${_UPSTREAM_SRCS_CMAKE}")
-    include("${VALKEY_GENERATED_DIR}/ValkeyUpstreamSources.cmake")
-else()
-    message(FATAL_ERROR "Missing ${VALKEY_SOURCE_DIR}/cmake/Modules/SourceFiles.cmake")
-endif()
+# valkey_load_upstream_sources: Include upstream SourceFiles.cmake directly in an
+# isolated function scope with CMAKE_SOURCE_DIR bound to VALKEY_SOURCE_DIR so no
+# text substitution or intermediate generated CMake list file is required.
+function(valkey_load_upstream_sources)
+    if(NOT EXISTS "${VALKEY_SOURCE_DIR}/cmake/Modules/SourceFiles.cmake")
+        message(FATAL_ERROR "Missing ${VALKEY_SOURCE_DIR}/cmake/Modules/SourceFiles.cmake")
+    endif()
+    set(CMAKE_SOURCE_DIR "${VALKEY_SOURCE_DIR}")
+    include("${VALKEY_SOURCE_DIR}/cmake/Modules/SourceFiles.cmake")
+    foreach(_SRC_LIST_VAR
+        VALKEY_SERVER_SRCS
+        VALKEY_CLI_SRCS
+        VALKEY_BENCHMARK_SRCS
+        VALKEY_RDMA_MODULE_SRCS
+        VALKEY_TLS_MODULE_SRCS
+    )
+        if(DEFINED ${_SRC_LIST_VAR})
+            set(${_SRC_LIST_VAR} "${${_SRC_LIST_VAR}}" PARENT_SCOPE)
+        endif()
+    endforeach()
+endfunction()
+
+valkey_load_upstream_sources()
 
 set(VALKEY_LUA_ENGINE_SRCS
     "${VALKEY_SOURCE_DIR}/src/modules/lua/engine_lua.c"
@@ -81,7 +92,17 @@ if(BUILD_LUA STREQUAL "module")
     )
 endif()
 
+# valkey_map_transformed_sources: Map pristine upstream Valkey C source paths to
+# their corresponding out-of-tree transformed paths under ${VALKEY_TRANSFORM_DIR}.
+#
+# Args:
+#   IN_SRCS: Semicolon-separated list of pristine source paths under ${VALKEY_SOURCE_DIR}.
+#   OUT_VAR: Parent-scope variable name receiving the mapped out-of-tree paths.
 function(valkey_map_transformed_sources IN_SRCS OUT_VAR)
+    if(NOT WIN32 AND NOT MSVC)
+        set(${OUT_VAR} "${IN_SRCS}" PARENT_SCOPE)
+        return()
+    endif()
     set(_MAPPED "")
     foreach(_SRC IN LISTS IN_SRCS)
         get_filename_component(_SRC_ABS "${_SRC}" ABSOLUTE)

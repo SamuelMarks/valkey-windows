@@ -157,11 +157,11 @@ jobs:
           ref: ${{ env.UPSTREAM_REF }}
           path: valkey
 
-      - name: Checkout auto-win-msvc (certified revision)
+      - name: Checkout auto-win-msvc (latest master)
         uses: actions/checkout@v7
         with:
           repository: SamuelMarks/auto-win-msvc
-          ref: 7c663269c7d511fc4a0f3e33bd6a20d6fde66a55
+          ref: master
           path: auto-win-msvc
 
       - name: Install NSIS and WiX Toolset

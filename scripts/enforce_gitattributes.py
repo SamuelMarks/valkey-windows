@@ -26,7 +26,10 @@ LF = bytes([10])
 CR = bytes([13])
 UTF8_BOM = bytes([0xEF, 0xBB, 0xBF])
 
-FORBIDDEN_PATCH_CONTENT_RE = re.compile(r"\b(?:git\s+apply|PATCH_COMMAND)\b")
+FORBIDDEN_PATCH_CONTENT_RE = re.compile(
+    r"(?:\bgit\s+apply\b|\bPATCH_COMMAND\b|\bstring\s*\(\s*(?:REGEX\s+)?REPLACE\b|\bfile\s*\(\s*READ\b)",
+    re.IGNORECASE,
+)
 PATCH_SCAN_EXTENSIONS: tuple[str, ...] = (".cmake", ".bat", ".cmd", ".ps1", ".sh")
 
 

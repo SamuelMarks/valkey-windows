@@ -1,17 +1,17 @@
 # =============================================================================
-# cmake/ValkeyCompat.cmake - Out-of-Tree auto-win-msvc & Header Generation
+# cmake/ValkeyCompat.cmake - Out-of-Tree auto-win-msvc & Release Metadata
 #
-# Resolves canonical auto-win-msvc (preferring sibling ../auto-win-msvc when
-# present, pinned to certified revision 7c663269c7d511fc4a0f3e33bd6a20d6fde66a55),
-# loads AutoWinMsvcTransform.cmake, generates release.h and msvc_compat.h under
-# ${PROJECT_BINARY_DIR}/generated, and exposes valkey_platform_compat.
+# Resolves canonical auto-win-msvc at the latest unpinned master branch
+# (preferring sibling ../auto-win-msvc when present), loads
+# AutoWinMsvcTransform.cmake, generates build-metadata release.h under
+# ${VALKEY_GENERATED_DIR}, and exposes valkey_platform_compat backed directly
+# by auto-win-msvc (/FIauto-win-msvc-configure.h) with zero local .h/.c shims.
 # =============================================================================
 
 include(FetchContent)
-include(CheckIncludeFiles)
 
 set(AUTO_WIN_MSVC_BUILD_TESTING OFF CACHE BOOL "Disable auto-win-msvc tests" FORCE)
-set(AUTO_WIN_MSVC_CRT "Shared" CACHE STRING "Use shared CRT to match Valkey" FORCE)
+set(AUTO_WIN_MSVC_CRT "Static" CACHE STRING "Use static CRT to match Valkey" FORCE)
 
 if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC OR "${FETCHCONTENT_SOURCE_DIR_AUTO_WIN_MSVC}" STREQUAL "")
     get_filename_component(_AWM_SIBLING_DIR "${PROJECT_SOURCE_DIR}/../auto-win-msvc" ABSOLUTE)
@@ -23,7 +23,7 @@ endif()
 FetchContent_Declare(
     auto_win_msvc
     GIT_REPOSITORY https://github.com/SamuelMarks/auto-win-msvc.git
-    GIT_TAG        7c663269c7d511fc4a0f3e33bd6a20d6fde66a55
+    GIT_TAG        master
     EXCLUDE_FROM_ALL
 )
 FetchContent_MakeAvailable(auto_win_msvc)
@@ -78,241 +78,38 @@ endif()
 add_library(valkey_platform_compat INTERFACE)
 
 if(MSVC)
-    set(_VALKEY_POSIX_STUBS_DIR "${VALKEY_GENERATED_DIR}/posix_stubs")
-    file(MAKE_DIRECTORY
-        "${_VALKEY_POSIX_STUBS_DIR}/arpa"
-        "${_VALKEY_POSIX_STUBS_DIR}/netinet"
-        "${_VALKEY_POSIX_STUBS_DIR}/sys"
-    )
-    file(WRITE "${_VALKEY_POSIX_STUBS_DIR}/sched.h" "#include <posix-sched.h>\n")
-
-    file(WRITE "${VALKEY_GENERATED_DIR}/msvc_compat.h" [[
-#ifndef VALKEY_WINDOWS_MSVC_COMPAT_H
-#define VALKEY_WINDOWS_MSVC_COMPAT_H
-#if defined(_M_X64) && !defined(__x86_64__)
-#define __x86_64__ 1
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef NOUSER
-#define NOUSER
-#endif
-#ifndef NOGDI
-#define NOGDI
-#endif
-#ifndef __attribute__
-#define __attribute__(...)
-#endif
-#ifndef __attribute
-#define __attribute(...)
-#endif
-#ifndef __thread
-#define __thread __declspec(thread)
-#endif
-#ifndef __inline__
-#define __inline__ __inline
-#endif
-#ifndef __restrict__
-#define __restrict__ __restrict
-#endif
-#define _OFF_T_DEFINED
-#define _off_t __int64
-#define off_t __int64
-#ifndef F_GETFD
-#define F_GETFD 1
-#endif
-#ifndef F_SETFD
-#define F_SETFD 2
-#endif
-#ifndef F_GETFL
-#define F_GETFL 3
-#endif
-#ifndef F_SETFL
-#define F_SETFL 4
-#endif
-#ifndef O_NONBLOCK
-#define O_NONBLOCK 0x4000
-#endif
-#ifndef FD_CLOEXEC
-#define FD_CLOEXEC 1
-#endif
-#ifndef O_CLOEXEC
-#define O_CLOEXEC 0x80000
-#endif
-#ifndef AF_LOCAL
-#define AF_LOCAL 1
-#endif
-#ifndef SIGPIPE
-#define SIGPIPE 13
-#endif
-#ifndef IOV_MAX
-#define IOV_MAX 1024
-#endif
-#ifndef PATH_MAX
-#define PATH_MAX 4096
-#endif
-#include <stdint.h>
-#include <posix-time.h>
-#include <malloc.h>
-#include <posix-stat.h>
-#include <posix-types.h>
-#include <strings.h>
-#include <posix-core.h>
-#include <posix-signal.h>
-#include <posix-sockets.h>
-#include <posix-dlfcn.h>
-#include <posix-arpa-inet.h>
-#include <posix-dirent.h>
-#include <posix-signal-ext.h>
-#ifndef _SC_PAGESIZE
-#define _SC_PAGESIZE 1
-#endif
-#ifndef ESOCKTNOSUPPORT
-#define ESOCKTNOSUPPORT 121
-#endif
-#ifndef EPFNOSUPPORT
-#define EPFNOSUPPORT 122
-#endif
-#ifndef SIGHUP
-#define SIGHUP 1
-#endif
-#ifndef SIGSTOP
-#define SIGSTOP 19
-#endif
-#ifndef SIGUSR1
-#define SIGUSR1 10
-#endif
-#ifndef SIGTRAP
-#define SIGTRAP 5
-#endif
-#ifndef SIG_BLOCK
-#define SIG_BLOCK 0
-#endif
-#ifndef SIGKILL
-#define SIGKILL 9
-#endif
-#ifndef SIGBUS
-#define SIGBUS 10
-#endif
-#ifndef SI_USER
-#define SI_USER 0
-#endif
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-#ifndef SHUT_RDWR
-#define SHUT_RDWR 2
-#endif
-#ifndef SSIZE_MAX
-#ifdef _WIN64
-#define SSIZE_MAX 9223372036854775807LL
-#else
-#define SSIZE_MAX 2147483647
-#endif
-#endif
-#ifndef BYTE_ORDER
-#define LITTLE_ENDIAN 1234
-#define BIG_ENDIAN 4321
-#define BYTE_ORDER LITTLE_ENDIAN
-#endif
-#undef LoadString
-#undef ERROR
-#undef WORD
-#define WORD valkey_sha256_WORD
-#undef _S_IEXEC
-#define _S_IEXEC 00100
-#undef _S_IREAD
-#define _S_IREAD 00400
-#undef _S_IWRITE
-#define _S_IWRITE 00200
-#include <stdlib.h>
-#include <intrin.h>
-#include <fcntl.h>
-static inline int __builtin_clz(unsigned int x) {
-    unsigned long r;
-    if (_BitScanReverse(&r, x)) return 31 - (int)r;
-    return 32;
-}
-static inline int __builtin_clzll(unsigned long long x) {
-    unsigned long r;
-    if (_BitScanReverse64(&r, x)) return 63 - (int)r;
-    return 64;
-}
-#define __builtin_clzl __builtin_clzll
-static inline int __builtin_ctz(unsigned int x) {
-    unsigned long r;
-    if (_BitScanForward(&r, x)) return (int)r;
-    return 32;
-}
-static inline int __builtin_ctzll(unsigned long long x) {
-    unsigned long r;
-    if (_BitScanForward64(&r, x)) return (int)r;
-    return 64;
-}
-#define __builtin_ctzl __builtin_ctzll
-static inline int __builtin_popcount(unsigned int x) { return (int)__popcnt(x); }
-static inline uint64_t __builtin_bswap64(uint64_t x) { return _byteswap_uint64(x); }
-#ifndef random
-#define random rand
-#endif
-#ifndef srandom
-#define srandom srand
-#endif
-#if defined(_M_X64) || defined(_M_IX86)
-#include <xmmintrin.h>
-#define __builtin_prefetch(addr, ...) _mm_prefetch((const char *)(addr), _MM_HINT_T0)
-#else
-#define __builtin_prefetch(addr, ...) ((void)(addr))
-#endif
-static inline int __builtin_cpu_supports(const char *feature) {
-    (void)feature;
-    return 0;
-}
-#ifndef ftello
-#define ftello _ftelli64
-#endif
-#ifndef fseeko
-#define fseeko _fseeki64
-#endif
-static inline char *ctime_r(const time_t *timep, char *buf) {
-    ctime_s(buf, 26, timep);
-    return buf;
-}
-#undef _sptr
-#define _sptr valkey_zset_sptr
-#endif
-]])
-
     add_library(valkey_msvc_compat INTERFACE)
     target_link_libraries(valkey_msvc_compat INTERFACE auto-win-msvc)
     target_include_directories(valkey_msvc_compat BEFORE INTERFACE
         "${VALKEY_GENERATED_DIR}"
-        "${_VALKEY_POSIX_STUBS_DIR}"
         "${VALKEY_TRANSFORM_DIR}/src"
     )
     target_compile_definitions(valkey_msvc_compat INTERFACE
+        _FILE_OFFSET_BITS=64
+        _ENABLE_ATOMIC_ALIGNMENT_FIX
         HAVE_PIPE2=1
         HAVE_EPOLL=1
         HAVE_EPOLL_CREATE=1
         HAVE_EPOLL_WAIT=1
         _CRT_SECURE_NO_WARNINGS
+        _CRT_NONSTDC_NO_DEPRECATE
         _CRT_NONSTDC_NO_WARNINGS
         _WINSOCK_DEPRECATED_NO_WARNINGS
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
     )
     target_compile_options(valkey_msvc_compat INTERFACE
         /std:c11
         /experimental:c11atomics
-        "/FIposix-types.h"
-        "/FI${VALKEY_GENERATED_DIR}/msvc_compat.h"
+        /FIauto-win-msvc-configure.h
         /wd4273
         /wd4005
         /wd4067
         /wd5106
     )
+    if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
+        target_link_options(valkey_msvc_compat INTERFACE /MANIFEST:NO /INCREMENTAL:NO)
+    endif()
     target_link_libraries(valkey_platform_compat INTERFACE valkey_msvc_compat)
 else()
     target_include_directories(valkey_platform_compat BEFORE INTERFACE
