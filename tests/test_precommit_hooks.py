@@ -375,6 +375,49 @@ class TestPrecommitMatrix(unittest.TestCase):
                 precommit_matrix.verify_zero_patch_layout(td)
             self.assertEqual(ctx_a.exception.code, ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION)
 
+    def test_verify_sibling_auto_win_msvc_polyfills(self) -> None:
+        """Verify sibling ``../auto-win-msvc`` Windows ``fork``/``pipe2`` polyfill contract."""
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        precommit_matrix.verify_sibling_auto_win_msvc_polyfills(repo_root)
+
+        with tempfile.TemporaryDirectory() as outer_dir:
+            repo_dir = os.path.join(outer_dir, "valkey-windows")
+            awm_dir = os.path.join(outer_dir, "auto-win-msvc")
+            os.makedirs(repo_dir)
+
+            precommit_matrix.verify_sibling_auto_win_msvc_polyfills(repo_dir)
+
+            os.makedirs(awm_dir)
+            with open(os.path.join(awm_dir, "CMakeLists.txt"), "w", encoding="utf-8") as cmake_f:
+                cmake_f.write("cmake_minimum_required(VERSION 3.20)\n")
+
+            with self.assertRaises(ValkeyScriptError) as missing_file_ctx:
+                precommit_matrix.verify_sibling_auto_win_msvc_polyfills(repo_dir)
+            self.assertEqual(
+                missing_file_ctx.exception.code,
+                ValkeyScriptErrorCode.POLYFILL_CONTRACT_VIOLATION,
+            )
+
+            for rel_parts, required_tokens in precommit_matrix._REQUIRED_AWM_POLYFILL_TOKENS:
+                full_target = os.path.join(awm_dir, *rel_parts)
+                os.makedirs(os.path.dirname(full_target), exist_ok=True)
+                with open(full_target, "w", encoding="utf-8") as target_f:
+                    target_f.write("\n".join(required_tokens) + "\n")
+
+            precommit_matrix.verify_sibling_auto_win_msvc_polyfills(repo_dir)
+
+            first_rel_parts, _ = precommit_matrix._REQUIRED_AWM_POLYFILL_TOKENS[0]
+            first_file = os.path.join(awm_dir, *first_rel_parts)
+            with open(first_file, "w", encoding="utf-8") as bad_f:
+                bad_f.write("#define O_CLOEXEC 0\n")
+
+            with self.assertRaises(ValkeyScriptError) as missing_tok_ctx:
+                precommit_matrix.verify_sibling_auto_win_msvc_polyfills(repo_dir)
+            self.assertEqual(
+                missing_tok_ctx.exception.code,
+                ValkeyScriptErrorCode.POLYFILL_CONTRACT_VIOLATION,
+            )
+
     def test_default_wineprefix(self) -> None:
         """Verify isolated ``wine_valkey_windows`` prefix resolution."""
         with patch.dict(os.environ, {"TMPDIR": "/var/folders/xy/"}, clear=False):

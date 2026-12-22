@@ -38,6 +38,82 @@ def sanitize_git_env(environ: MutableMapping[str, str] | None = None) -> None:
 sanitize_git_env()
 
 
+_REQUIRED_AWM_POLYFILL_TOKENS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("include", "auto-win-msvc-configure.h"),
+        (
+            "#define O_CLOEXEC _O_NOINHERIT",
+            "posix_core_fork_exit_intercept",
+            "#define _exit posix__exit",
+            "AWM_CFG_SOCK_ARG",
+        ),
+    ),
+    (
+        ("posix-fcntl", "include", "fcntl.h"),
+        ("#define O_CLOEXEC _O_NOINHERIT",),
+    ),
+    (
+        ("posix-core", "include", "posix-core.h"),
+        ("posix_core_fork_exit_intercept", "#define _exit posix__exit"),
+    ),
+    (
+        ("posix-core", "src", "posix-core.c"),
+        (
+            "g_posix_in_forked_child",
+            "posix_core_fork_exit_intercept",
+            "(flags & O_NONBLOCK) != 0",
+        ),
+    ),
+    (
+        ("posix-core", "src", "posix_read_write.c"),
+        (
+            "read_file_fn((void *)(uintptr_t)s",
+            "write_file_fn((void *)(uintptr_t)s",
+            "get_overlapped_result_fn((void *)(uintptr_t)s",
+            "g_rw_hooks.close_handle_fn((void *)sock_h);",
+        ),
+    ),
+)
+
+
+def verify_sibling_auto_win_msvc_polyfills(repo_root: str = ".") -> None:
+    """Verify sibling ``../auto-win-msvc`` provides required Windows ``fork``/``pipe2`` polyfills.
+
+    When ``../auto-win-msvc/CMakeLists.txt`` is present next to ``repo_root``, validates that
+    ``O_CLOEXEC`` is non-zero (preventing ``anetPipe`` from falling back to a blocking Win32
+    anonymous pipe during ``BGSAVE``), ``pipe2`` honors ``O_NONBLOCK``, static-CRT ``fork()``
+    children terminate via ``TerminateProcess``, and ``posix_read``/``posix_write``/``posix_close``
+    use underlying socket NT handles in cloned children.
+
+    Args:
+        repo_root: Repository root directory whose parent may contain ``auto-win-msvc``.
+
+    Raises:
+        ValkeyScriptError: If a sibling ``../auto-win-msvc`` checkout is missing any required
+            polyfill file or contract token.
+    """
+    abs_root = os.path.abspath(repo_root)
+    sibling_awm = os.path.abspath(os.path.join(abs_root, "..", "auto-win-msvc"))
+    if not os.path.isfile(os.path.join(sibling_awm, "CMakeLists.txt")):
+        return
+
+    for rel_parts, required_tokens in _REQUIRED_AWM_POLYFILL_TOKENS:
+        target_path = os.path.join(sibling_awm, *rel_parts)
+        if not os.path.isfile(target_path):
+            raise ValkeyScriptError(
+                ValkeyScriptErrorCode.POLYFILL_CONTRACT_VIOLATION,
+                f"Missing required auto-win-msvc polyfill file: {target_path}",
+            )
+        with open(target_path, encoding="utf-8") as handle:
+            content = handle.read()
+        for token in required_tokens:
+            if token not in content:
+                raise ValkeyScriptError(
+                    ValkeyScriptErrorCode.POLYFILL_CONTRACT_VIOLATION,
+                    f"Missing required polyfill token {token!r} in {target_path}",
+                )
+
+
 def verify_zero_patch_layout(repo_root: str = ".") -> None:
     """Assert that neither ``patches/`` nor vendored ``auto-win-msvc/`` exists.
 
@@ -45,7 +121,8 @@ def verify_zero_patch_layout(repo_root: str = ".") -> None:
         repo_root: Repository root directory to check.
 
     Raises:
-        ValkeyScriptError: If ``patches/`` or ``auto-win-msvc/`` exists under ``repo_root``.
+        ValkeyScriptError: If ``patches/`` or ``auto-win-msvc/`` exists under ``repo_root``,
+            or if a sibling ``../auto-win-msvc`` checkout violates required polyfill invariants.
     """
     patches_dir = os.path.join(repo_root, "patches")
     if os.path.exists(patches_dir):
@@ -59,6 +136,7 @@ def verify_zero_patch_layout(repo_root: str = ".") -> None:
             ValkeyScriptErrorCode.ZERO_PATCH_VIOLATION,
             f"Forbidden vendored auto-win-msvc directory exists: {vendored_awm}",
         )
+    verify_sibling_auto_win_msvc_polyfills(repo_root)
 
 
 def is_tool(name: str, path: str | None = None) -> bool:

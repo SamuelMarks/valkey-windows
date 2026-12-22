@@ -17,6 +17,7 @@ class ValkeyScriptErrorCode(IntEnum):
     ENCODING_VIOLATION = 5
     WORKFLOW_INVALID = 6
     ZERO_PATCH_VIOLATION = 7
+    POLYFILL_CONTRACT_VIOLATION = 8
 
 
 class ValkeyScriptError(Exception):
